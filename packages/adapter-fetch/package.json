@@ -1,0 +1,34 @@
+{
+  "name": "@dataflow-viz/adapter-fetch",
+  "version": "0.1.0",
+  "description": "window.fetch adapter for dataflow-viz",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean --external @dataflow-viz/core",
+    "dev": "tsup src/index.ts --format esm --dts --watch --external @dataflow-viz/core",
+    "typecheck": "tsc --noEmit",
+    "clean": "rimraf dist"
+  },
+  "peerDependencies": {
+    "@dataflow-viz/core": "^0.1.0"
+  },
+  "devDependencies": {
+    "@dataflow-viz/core": "workspace:*",
+    "rimraf": "^6.0.1",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.2"
+  },
+  "license": "MIT"
+}

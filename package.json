@@ -1,0 +1,19 @@
+{
+  "name": "dataflow-viz",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Hybrid React data-flow visualizer — mount tree + API/source adapters",
+  "scripts": {
+    "build": "pnpm -r --filter \"@dataflow-viz/*\" run build",
+    "dev": "pnpm -r --filter \"@dataflow-viz/*\" --parallel run dev",
+    "typecheck": "pnpm -r --filter \"@dataflow-viz/*\" run typecheck",
+    "clean": "pnpm -r --filter \"@dataflow-viz/*\" run clean",
+    "demo": "pnpm --filter @dataflow-viz/demo-app dev"
+  },
+  "engines": {
+    "node": ">=18",
+    "pnpm": ">=9"
+  },
+  "packageManager": "pnpm@9.15.0",
+  "license": "MIT"
+}
