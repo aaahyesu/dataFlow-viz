@@ -91,7 +91,7 @@ export const isFrameworkContextName = (name: string): boolean => {
   if (!value || value === 'Context') {
     return true;
   }
-  return /^(Router|ReactRedux|Redux|Motion|ConfigProvider|Theme|HeadManager|Pathname|SearchParams|Navigation|AppRouter|Intl|I18n|QueryClient|Hydration|Presence|LayoutRouter|TemplateContext|GlobalLayout|ImageConfig|Html|Head|StyleRegistry|Antd|CssVars|Emotion|Styled|Portal|IdContext|DisabledContext|SizeContext|FormProvider|FieldContext|MenuContext|TabsContext|Dropdown|Tooltip|Popover|Modal|Drawer|Spin|Alert|Notification|Message|AppContext|AppInsights|Floating|Dialog|PopUp|Auth(?!User)|Gnb\w*|GoogleAnalytics|DataCollection|SearchHistory|SideEffect|NoSSR)/i.test(
+  return /^(Router|ReactRedux|Redux|Motion|ConfigProvider|Theme|HeadManager|Pathname|PathParams|SearchParams|Navigation|AppRouter|Intl|I18n|QueryClient|Hydration|Presence|LayoutRouter|TemplateContext|GlobalLayout|ImageConfig|Html|Head|StyleRegistry|Antd|CssVars|Emotion|Styled|Portal|IdContext|DisabledContext|SizeContext|FormProvider|FieldContext|MenuContext|TabsContext|Dropdown|Tooltip|Popover|Modal|Drawer|Spin|Alert|Notification|Message|AppContext|AppInsights|Floating|Dialog|PopUp|Auth(?!User)|Gnb\w*|GoogleAnalytics|DataCollection|SearchHistory|SideEffect|NoSSR)/i.test(
     value,
   );
 };
@@ -105,6 +105,10 @@ export const isAppDataContextName = (name: string): boolean => {
     name,
   );
 };
+
+/** Props that appear on many framework providers — never relay without a prop edge */
+export const isAmbiguousRelayPropName = (propName: string): boolean =>
+  propName === 'value' || propName === 'children' || propName === 'data';
 
 const getAncestors = (id: string, parent: Map<string, string>): string[] => {
   const list: string[] = [];

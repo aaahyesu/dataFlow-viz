@@ -1,12 +1,16 @@
 import { summarizeProp, type PropKind, type PropSummary } from '@dataflow-viz/core';
 
 import type { Fiber } from './types';
+import { ContextProvider } from './types';
 import { getDisplayName, shouldIncludeFiber } from './find-roots';
 import { registerFiber } from './fiber-registry';
 import { getFiberId } from './snapshot';
 
 const NOISE_NAME =
-  /^(Anonymous|Provider|Consumer|Context\.Provider|Context\.Consumer|ForwardRef|Memo\(|Fragment|Suspense|ErrorBoundary|HydrationBoundary|QueryClientProvider|ConfigProvider|ThemeProvider|AppProvider|AuthProvider|AntdThemeProvider|AppInsights|IntlProvider|StyleRegistry|PathnameContext|HeadManager|Router|SideEffect)/i;
+  /^(Anonymous|Provider|Consumer|Context\.Provider|Context\.Consumer|ForwardRef|Memo\(|Fragment|Suspense|ErrorBoundary|HydrationBoundary|QueryClientProvider|ConfigProvider|ThemeProvider|AppProvider|AuthProvider|AntdThemeProvider|AppInsights|IntlProvider|StyleRegistry|PathnameContext|HeadManager|Router|SideEffect|SiteHeaderProvider|withRedux\(|MyApp)$/i;
+
+const LAYOUT_SHELL_NAME =
+  /^(MyApp|withRedux\(.+\)|Gnb\w*.*|Gnb.*Provider|HeaderProvider|FooterProvider|LayoutProvider)$/i;
 
 const WRAPPER_NAME =
   /(Wrapper|Styled|Container|Layout|Box|Flex|Stack|Spacer|Divider|Section|Row|Col|Grid|Frame|Shell|Chrome|Slot|Portal|Overlay|Backdrop|Motion|Animate|Transition)$/i;
@@ -112,6 +116,10 @@ const isNoiseName = (name: string) =>
   NOISE_NAME.test(name) ||
   name.startsWith('DataflowViz') ||
   name.startsWith('DataflowOverlay') ||
+  name.startsWith('ValueInspect') ||
+  name.startsWith('ElementPicker') ||
+  name.startsWith('BackendShare') ||
+  name.startsWith('TraceHop') ||
   name.toLowerCase().includes('dataflow');
 
 const propKeys = (fiber: Fiber): string[] => {
@@ -161,10 +169,13 @@ export const scoreInspectFiber = (fiber: Fiber): number => {
     score -= 20;
   }
 
-  // Data-ish props
+  // Data-ish props — but `value` alone is a Provider bag, not a leaf UI signal
   for (const key of keys) {
-    if (/^(states|events|data|item|items|product|hotel|package|schedule|detail|value|info|model|entity)/i.test(key)) {
+    if (/^(states|events|data|item|items|product|hotel|package|schedule|detail|info|model|entity)/i.test(key)) {
       score += 25;
+    }
+    if (key === 'value') {
+      score += 4;
     }
     if (STYLE_PROP_KEYS.has(key)) {
       score -= 2;
@@ -185,6 +196,18 @@ export const scoreInspectFiber = (fiber: Fiber): number => {
   }
   if (fiber._debugHookTypes && fiber._debugHookTypes.length > 0) {
     score += 8;
+  }
+  // Context/data shell — React DevTools owner is the consumer that renders, not Provider
+  if (/Provider$/i.test(name)) {
+    score -= 90;
+  }
+  for (const key of keys) {
+    if (/^(hashtags|tags|title|label|text|caption)$/i.test(key)) {
+      score += 22;
+    }
+  }
+  if (/(Card|Item|Row|List|Panel|Tile|Banner|Hero|Detail(?!ProductProvider))/i.test(name)) {
+    score += 18;
   }
 
   return score;
@@ -211,6 +234,10 @@ export const collectInspectCandidates = (start: Fiber | null): InspectCandidate[
 
   while (current && guard < 80) {
     guard += 1;
+    if (current.tag === ContextProvider) {
+      current = current.return;
+      continue;
+    }
     if (current.tag !== 3 && shouldIncludeFiber(current)) {
       const name = getDisplayName(current);
       if (!isNoiseName(name)) {
@@ -235,17 +262,39 @@ export const collectInspectCandidates = (start: Fiber | null): InspectCandidate[
   return list;
 };
 
+export const isProviderShellName = (name: string): boolean =>
+  /Provider$/i.test(name.trim()) || LAYOUT_SHELL_NAME.test(name.trim());
+
+/**
+ * DevTools-like owner: nearest useful composite that actually renders UI,
+ * not a Context/data Provider shell higher in the tree.
+ */
 export const pickBestCandidate = (candidates: InspectCandidate[]): InspectCandidate | null => {
   if (candidates.length === 0) {
     return null;
   }
-  // Prefer non-wrappers among the nearest ~8 ancestors
-  const near = candidates.slice(0, 8);
-  const ranked = [...near].sort((a, b) => b.score - a.score);
+  // Prefer nearer ancestors (React DevTools owner ≈ closest render component)
+  const near = candidates.slice(0, 14);
+  const ranked = [...near].sort((a, b) => {
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    // Tie-break: nearer to DOM (earlier in candidate list)
+    return near.indexOf(a) - near.indexOf(b);
+  });
+
+  const nonProvider = ranked.find(
+    (item) => !item.isWrapper && !isProviderShellName(item.name) && item.score >= 10,
+  );
+  if (nonProvider) {
+    return nonProvider;
+  }
+
   const best = ranked[0];
-  // If best is still a weak wrapper and a better parent exists nearby, prefer parent
-  if (best.isWrapper || best.score < 5) {
-    const better = ranked.find((item) => !item.isWrapper && item.score >= 15);
+  if (best.isWrapper || best.score < 5 || isProviderShellName(best.name)) {
+    const better = ranked.find(
+      (item) => !item.isWrapper && !isProviderShellName(item.name) && item.score >= 5,
+    );
     if (better) {
       return better;
     }

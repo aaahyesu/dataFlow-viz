@@ -53,16 +53,76 @@ export const extractPriceTokens = (text: string): number[] => {
   return tokens;
 };
 
-/** Split UI list text: "A, B, C" / "A / B" */
+/** Split UI list text: "A, B, C" / "A / B" / "#a #b #c" */
+export const extractHashTokens = (text: string): string[] => {
+  const normalized = normalizeText(text);
+  const tags = normalized.match(/#[^\s#]+/g) ?? [];
+  return tags.map((item) => item.trim()).filter((item) => item.length >= 2);
+};
+
 export const extractListTokens = (text: string): string[] => {
   const normalized = normalizeText(text);
-  if (!normalized.includes(',') && !normalized.includes('/') && !normalized.includes('·')) {
+  const hashTokens = extractHashTokens(normalized);
+  if (hashTokens.length >= 2) {
+    return hashTokens;
+  }
+  if (
+    !normalized.includes(',') &&
+    !normalized.includes('/') &&
+    !normalized.includes('·') &&
+    !normalized.includes('|')
+  ) {
     return [];
   }
   return normalized
     .split(/[,/·|]/)
     .map((item) => item.trim())
     .filter((item) => item.length >= 2);
+};
+
+/**
+ * Prefer `|` row segments when present (e.g. "인천 출발|가이드…|예약인원…").
+ * Falls back to list tokens.
+ */
+export const extractUiSegments = (text: string): string[] => {
+  const normalized = normalizeText(text);
+  if (normalized.includes('|')) {
+    return normalized
+      .split('|')
+      .map((item) => item.trim())
+      .filter((item) => item.length >= 1);
+  }
+  return extractListTokens(normalized);
+};
+
+/**
+ * True when a leaf string contributes to composed UI text.
+ * Short values (e.g. city "인천") are kept if they head a `|` / list segment.
+ */
+export const stringContributesToNeedle = (value: string, needle: string): boolean => {
+  const asString = normalizeText(value);
+  const needleNorm = normalizeText(needle);
+  if (!asString || !needleNorm || !needleNorm.includes(asString)) {
+    return false;
+  }
+
+  const segments = extractUiSegments(needleNorm);
+  if (segments.length >= 2) {
+    for (const segment of segments) {
+      if (segment === asString || segment.startsWith(`${asString} `) || segment.startsWith(asString)) {
+        return true;
+      }
+      if (asString.length >= 4 && segment.includes(asString)) {
+        return true;
+      }
+    }
+  }
+
+  // Non-segmented: skip tiny fragments that barely cover a huge needle
+  if (asString.length < 4 && asString.length * 4 < needleNorm.length) {
+    return false;
+  }
+  return asString.length >= 2;
 };
 
 export const scoreLiteralMatch = (literal: string, needle: string): number => {
@@ -133,7 +193,7 @@ export const scoreLiteralMatch = (literal: string, needle: string): number => {
   return 0;
 };
 
-/** 출발/도착 항공여정처럼 여러 필드가 합쳐진 UI 텍스트 */
+/** 출발/도착 항공여정·상품 카드처럼 여러 필드가 합쳐진 UI 텍스트 */
 export const isRichCompositeText = (text: string): boolean => {
   const value = normalizeText(text);
   if (value.length < 28) {
@@ -144,6 +204,16 @@ export const isRichCompositeText = (text: string): boolean => {
   const hasArrow = /→|->|⟶/.test(value);
   const hasLegLabel = /출발\s*:|도착\s*:/.test(value);
   const hasTime = /\b\d{1,2}:\d{2}\b/.test(value);
+  const hashCount = extractHashTokens(value).length;
+  if (value.length >= 40 && hashCount >= 1) {
+    return true;
+  }
+  if (value.length >= 50 && /\[[^\]]{2,}\]/.test(value)) {
+    return true;
+  }
+  if (value.length >= 35 && /여행|투어|패키지|\d+\s*일/.test(value)) {
+    return true;
+  }
   return (
     (hasLegLabel && (hasArrow || hasTime)) ||
     (hasArrow && dateCount >= 2) ||
@@ -152,21 +222,126 @@ export const isRichCompositeText = (text: string): boolean => {
   );
 };
 
+/** GNB·사이트 설정 등 네비/레이아웃용 context 필드 (상품 본문과 혼동 방지) */
+export const isSiteConfigFieldPath = (path: string): boolean =>
+  /(^|\.)(main(Pc|Mo)?Gnb|serverRenderedNav|gnb|webSite|website|siteNo|menuNo|navMenu|headerMenu|footerMenu|layoutConfig)(\.|$|[A-Z])/i.test(
+    path,
+  ) ||
+  /gnbCategory|parentGnbCategory|siteNo|categoryNo|subCategories$/i.test(path) ||
+  /(^|\.)serverRenderedNav(\.|$)/i.test(path);
+
+/**
+ * Fraction of needle length covered by related field string values.
+ * Tiny IDs (siteNo=2) must not claim a long product marketing string.
+ */
+export const relatedFieldsCoverageRatio = (
+  needle: string,
+  relatedFields?: RelatedFieldHit[],
+): number => {
+  const needleNorm = normalizeText(needle);
+  if (!needleNorm || !relatedFields?.length) {
+    return 0;
+  }
+  let covered = 0;
+  const seen = new Set<string>();
+  for (const field of relatedFields) {
+    if (field.value === undefined || field.value === null) {
+      continue;
+    }
+    const raw = normalizeText(String(field.value));
+    if (!raw || seen.has(raw)) {
+      continue;
+    }
+    seen.add(raw);
+    if (typeof field.value === 'number' || /^\d+$/.test(raw)) {
+      // Numbers contribute little to long marketing copy
+      covered += Math.min(raw.length, 2);
+      continue;
+    }
+    if (needleNorm.includes(raw)) {
+      covered += raw.length;
+    }
+  }
+  return covered / needleNorm.length;
+};
+
+/** Reject multi-field hits that barely cover a long composed UI string */
+export const hasInsufficientMultiFieldCoverage = (
+  needle: string,
+  relatedFields: RelatedFieldHit[] | undefined,
+  minRatio = 0.35,
+): boolean => {
+  if (!relatedFields || relatedFields.length < 2) {
+    return false;
+  }
+  const needleNorm = normalizeText(needle);
+  if (needleNorm.length < 28 && !isRichCompositeText(needleNorm)) {
+    return false;
+  }
+  return relatedFieldsCoverageRatio(needleNorm, relatedFields) < minRatio;
+};
+
+/** 상품/여정 UI 문자열이 GNB·사이트 설정 bag에 weak 매칭된 경우 */
+export const isWeakSiteConfigDomMatch = (
+  path: string,
+  needle: string,
+  score: number,
+  relatedFields?: RelatedFieldHit[],
+): boolean => {
+  const paths = [
+    path,
+    ...(relatedFields?.map((field) => field.path) ?? []),
+  ];
+  const hasSiteConfig = paths.some((item) => isSiteConfigFieldPath(item));
+  if (!hasSiteConfig) {
+    return false;
+  }
+  // Site-config bags never own rich product / itinerary UI strings
+  if (isRichCompositeText(needle) || needle.length >= 40) {
+    return true;
+  }
+  if (score >= 1000) {
+    return false;
+  }
+  return score < 500;
+};
+
 /**
  * Match string[] that UI rendered via .join(', ') / similar.
- * Returns score; path should stay on the array itself (not [0]).
+ * Host-agnostic: never let a huge vocabulary/dictionary array win via
+ * loose token overlap against a short joined UI string (false API path).
  */
-export const scoreJoinedArray = (items: unknown[], needle: string): number => {
+export type MatchQuality =
+  | 'exact'
+  | 'literal'
+  | 'joined'
+  | 'token-overlap'
+  | 'multi-field'
+  | 'coverage';
+
+export type JoinedArrayMatch = {
+  score: number;
+  quality: MatchQuality;
+};
+
+export const scoreJoinedArray = (
+  items: unknown[],
+  needle: string,
+): JoinedArrayMatch => {
   const strings = items
     .filter((item): item is string => typeof item === 'string')
     .map((item) => normalizeText(item))
     .filter(Boolean);
   if (strings.length === 0) {
-    return 0;
+    return { score: 0, quality: 'token-overlap' };
   }
 
   if (strings.length === 1) {
-    return scoreLiteralMatch(strings[0]!, needle);
+    const score = scoreLiteralMatch(strings[0]!, needle);
+    return {
+      score,
+      quality: score >= 1000 ? 'exact' : score >= 300 ? 'literal' : 'token-overlap',
+    };
   }
 
   const separators = [', ', ',', ' / ', '/', ' · ', '·', ' | ', '|', ' '];
@@ -178,29 +353,102 @@ export const scoreJoinedArray = (items: unknown[], needle: string): number => {
       best = score;
     }
   }
+  // Hashtag rows often use space-separated "#a #b" — try that join explicitly
+  if (extractHashTokens(needle).length >= 2) {
+    const hashJoined = strings
+      .map((item) => (item.startsWith('#') ? item : `#${item}`))
+      .join(' ');
+    const hashScore = scoreLiteralMatch(hashJoined, needle);
+    if (hashScore > best) {
+      best = hashScore;
+    }
+  }
+  if (best >= 1000) {
+    return { score: best + 80, quality: 'exact' };
+  }
   if (best >= 300) {
-    return best + 80;
+    return { score: best + 80, quality: 'joined' };
   }
 
   const tokens = extractListTokens(needle);
-  if (tokens.length >= 2) {
-    let hits = 0;
-    for (const token of tokens) {
-      if (
-        strings.some(
-          (item) => item === token || item.includes(token) || token.includes(item),
-        )
-      ) {
-        hits += 1;
-      }
-    }
-    const ratio = hits / tokens.length;
-    if (hits >= 2 && ratio >= 0.5) {
-      return 400 + hits * 25 + Math.round(ratio * 40);
-    }
+  if (tokens.length < 2) {
+    return { score: best > 0 ? best : 0, quality: best >= 300 ? 'joined' : 'token-overlap' };
   }
 
-  return best > 0 ? best : 0;
+  // Huge arrays (search dict / similarWords / tag index): token overlap is not provenance
+  const hugeArray = strings.length > Math.max(tokens.length * 8, 48);
+  if (hugeArray) {
+    return { score: 0, quality: 'token-overlap' };
+  }
+
+  const normalizeToken = (value: string) =>
+    normalizeText(value).replace(/^#/, '').toLowerCase();
+
+  let hits = 0;
+  let exactHits = 0;
+  const avgLen = itemLengthHint(strings);
+  for (const token of tokens) {
+    const tokenNorm = normalizeToken(token);
+    if (!tokenNorm) {
+      continue;
+    }
+    let matchedExact = false;
+    let matchedLoose = false;
+    for (const item of strings) {
+      const itemNorm = normalizeToken(item);
+      if (itemNorm === tokenNorm || item === token) {
+        matchedExact = true;
+        break;
+      }
+      if (
+        itemLikelyListMember(avgLen, token) &&
+        (item.includes(token) || token.includes(item))
+      ) {
+        matchedLoose = true;
+      }
+    }
+    if (matchedExact) {
+      exactHits += 1;
+      hits += 1;
+    } else if (matchedLoose) {
+      hits += 1;
+    }
+  }
+  const ratio = hits / tokens.length;
+  // Prefer near-complete coverage; reject sparse overlap into large lists
+  if (exactHits >= 2 && exactHits / tokens.length >= 0.75 && strings.length <= tokens.length * 4) {
+    return {
+      score: 420 + exactHits * 30 + Math.round(ratio * 40),
+      quality: 'joined',
+    };
+  }
+  if (hits >= 2 && ratio >= 0.5 && strings.length <= tokens.length * 3) {
+    return {
+      score: 280 + hits * 20 + Math.round(ratio * 30),
+      quality: 'token-overlap',
+    };
+  }
+
+  return { score: best > 0 ? best : 0, quality: 'token-overlap' };
+};
+
+const itemLengthHint = (strings: string[]): number => {
+  if (strings.length === 0) {
+    return 0;
+  }
+  return strings.reduce((sum, item) => sum + item.length, 0) / strings.length;
+};
+
+/** Avoid `#모나코`.includes(`모`) style noise when comparing list members */
+const itemLikelyListMember = (avgItemLen: number, token: string): boolean => {
+  const cleaned = token.replace(/^#/, '');
+  if (cleaned.length < 2) {
+    return false;
+  }
+  if (avgItemLen > 0 && cleaned.length * 3 < avgItemLen) {
+    return false;
+  }
+  return true;
 };
 
 export type RelatedFieldHit = {
@@ -215,7 +463,11 @@ export type ScoredPath = {
   path: string;
   score: number;
   relatedPaths?: RelatedFieldHit[];
+  quality?: MatchQuality;
 };
+
+export const isStrongMatchQuality = (quality?: MatchQuality): boolean =>
+  quality === 'exact' || quality === 'literal' || quality === 'joined' || quality === 'multi-field';
 
 /** Number appears as its own token in text (not as part of a larger number). */
 const numberAppearsAsToken = (needle: string, value: number): boolean => {
@@ -248,6 +500,9 @@ export const collectSiblingFieldHits = (
 
   for (const [key, child] of Object.entries(record)) {
     if (key === 'children' || typeof child === 'function') {
+      continue;
+    }
+    if (isOpaqueRuntimeKey(key) || isOpaqueRuntimeValue(child)) {
       continue;
     }
     const fullPath = path ? `${path}.${key}` : key;
@@ -300,15 +555,24 @@ export const collectSiblingFieldHits = (
         continue;
       }
 
-      // String leaf contained in UI text
-      if (asString.length >= 2 && needleNorm.includes(asString)) {
-        // Avoid tiny fragments claiming huge strings alone — ok as sibling
-        if (asString.length * 4 < needleNorm.length && asString.length < 4) {
-          continue;
+      // String leaf contained in UI text (incl. short segment heads like city names)
+      if (stringContributesToNeedle(asString, needleNorm)) {
+        let score = 160 + Math.min(asString.length, 50);
+        const segments = extractUiSegments(needleNorm);
+        if (
+          segments.length >= 2 &&
+          segments.some(
+            (segment) =>
+              segment === asString ||
+              segment.startsWith(`${asString} `) ||
+              segment.startsWith(asString),
+          )
+        ) {
+          score += 80;
         }
         hits.push({
           path: fullPath,
-          score: 160 + Math.min(asString.length, 50),
+          score,
           role: leafKeyName(fullPath),
           value: asString,
         });
@@ -316,13 +580,85 @@ export const collectSiblingFieldHits = (
       continue;
     }
 
-    // One nesting level (e.g. booking.minSeat) — still generic
-    if (
-      nestDepth < 1 &&
-      child &&
-      typeof child === 'object' &&
-      !Array.isArray(child)
-    ) {
+    // string[] / number[] (e.g. regions: ["인천"]) — items compose UI with join(' / ')
+    if (Array.isArray(child)) {
+      const allPrimitive = child.every(
+        (item) =>
+          item === null ||
+          item === undefined ||
+          typeof item === 'string' ||
+          typeof item === 'number' ||
+          typeof item === 'boolean',
+      );
+      if (allPrimitive) {
+        for (let index = 0; index < Math.min(child.length, 24); index += 1) {
+          const item = child[index];
+          if (item === null || item === undefined) {
+            continue;
+          }
+          const asString = normalizeText(String(item));
+          if (!asString || /^(Y|N|true|false)$/i.test(asString)) {
+            continue;
+          }
+          const itemPath = `${fullPath}[${index}]`;
+          if (typeof item === 'number' || /^-?\d+(\.\d+)?$/.test(asString)) {
+            const num = Number(asString);
+            if (Number.isFinite(num) && numberAppearsAsToken(needleNorm, num)) {
+              hits.push({
+                path: itemPath,
+                score: 200,
+                role: leafKeyName(fullPath),
+                value: num,
+              });
+            }
+            continue;
+          }
+          if (stringContributesToNeedle(asString, needleNorm)) {
+            let score = 180 + Math.min(asString.length, 50);
+            const segments = extractUiSegments(needleNorm);
+            if (
+              segments.length >= 2 &&
+              segments.some(
+                (segment) =>
+                  segment === asString ||
+                  segment.startsWith(`${asString} `) ||
+                  segment.startsWith(asString),
+              )
+            ) {
+              score += 100;
+            }
+            hits.push({
+              path: itemPath,
+              score,
+              role: leafKeyName(fullPath),
+              value: asString,
+            });
+          }
+        }
+        continue;
+      }
+
+      // object[] (e.g. dates: [{ night, days }]) — peek items as sibling bags
+      if (nestDepth < 2) {
+        for (let index = 0; index < Math.min(child.length, 8); index += 1) {
+          const item = child[index];
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            hits.push(
+              ...collectSiblingFieldHits(
+                item as Record<string, unknown>,
+                needleNorm,
+                `${fullPath}[${index}]`,
+                nestDepth + 1,
+              ),
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    // Nested bags (e.g. booking.minSeat, guideInfo.name) — still generic
+    if (nestDepth < 2 && child && typeof child === 'object' && !Array.isArray(child)) {
       hits.push(
         ...collectSiblingFieldHits(
           child as Record<string, unknown>,
@@ -370,10 +706,47 @@ export const matchMultiFieldInRecord = (
   related.sort((a, b) => b.score - a.score);
   const trimmed = related.slice(0, 8);
 
+  // Reject site-config compositions (GNB ids / category names) against long UI text
+  if (
+    isWeakSiteConfigDomMatch(trimmed[0]!.path, needle, 650, trimmed) ||
+    hasInsufficientMultiFieldCoverage(needle, trimmed)
+  ) {
+    return null;
+  }
+
+  // Reward covering distinct UI segments (pipe / list rows), not only one cluster
+  const segments = extractUiSegments(needle);
+  let segmentCoverage = 0;
+  if (segments.length >= 2) {
+    for (const segment of segments) {
+      const covered = trimmed.some((hit) => {
+        const raw = String(hit.value ?? '');
+        if (!raw) {
+          return false;
+        }
+        return (
+          segment === raw ||
+          segment.startsWith(`${raw} `) ||
+          segment.startsWith(raw) ||
+          (raw.length >= 4 && segment.includes(raw)) ||
+          (typeof hit.value === 'number' && numberAppearsAsToken(segment, hit.value))
+        );
+      });
+      if (covered) {
+        segmentCoverage += 1;
+      }
+    }
+  }
+
   return {
     path: trimmed[0]!.path,
-    score: 650 + trimmed.length * 70 + distinctValues.size * 20,
+    score:
+      650 +
+      trimmed.length * 70 +
+      distinctValues.size * 20 +
+      segmentCoverage * 90,
     relatedPaths: trimmed,
+    quality: 'multi-field',
   };
 };
 
@@ -478,11 +851,62 @@ export const scoreObjectCoverage = (
   return {
     path: path || 'value',
     score: coverage + hits * 30 + 100,
+    quality: 'coverage',
   };
 };
 
 /**
+ * Never walk DOM nodes / React Fiber trees as if they were app data.
+ * (ValueInspectPanel props include `pick.element` → `__reactFiber$…` and
+ * previously produced paths like pick.element.__reactFiber….pendingProps.value.tags)
+ */
+export const isOpaqueRuntimeValue = (value: unknown): boolean => {
+  if (value === null || value === undefined) {
+    return true;
+  }
+  if (typeof value === 'function') {
+    return true;
+  }
+  if (typeof value !== 'object') {
+    return false;
+  }
+  if (typeof Node !== 'undefined' && value instanceof Node) {
+    return true;
+  }
+  if (typeof Element !== 'undefined' && value instanceof Element) {
+    return true;
+  }
+  if (typeof Window !== 'undefined' && value instanceof Window) {
+    return true;
+  }
+  const record = value as Record<string, unknown>;
+  // React element
+  if (record.$$typeof != null) {
+    return true;
+  }
+  // Fiber-like object
+  if (
+    ('tag' in record && 'return' in record && ('pendingProps' in record || 'memoizedProps' in record)) ||
+    ('stateNode' in record && 'child' in record && 'sibling' in record) ||
+    '_debugOwner' in record ||
+    'alternate' in record && 'lanes' in record && 'memoizedState' in record
+  ) {
+    return true;
+  }
+  return false;
+};
+
+/** Keys that are React/DOM plumbing, never app API fields */
+export const isOpaqueRuntimeKey = (key: string): boolean =>
+  key.startsWith('__react') ||
+  key.startsWith('__REACT') ||
+  /^(alternate|return|pendingProps|memoizedProps|memoizedState|stateNode|child|sibling|_debugOwner|_debugSource|_debugHookTypes|dependencies|updateQueue|lanes|childLanes|flags|subtreeFlags|deletions|elementType|type|ref|refCleanup)$/i.test(
+    key,
+  );
+
+/**
  * Deep walk: strings, joined string[], multi-field object coverage.
+ * Host-agnostic: only JSON-ish app data — never Fiber/DOM graphs.
  */
 export const walkValueForTextScored = (
   value: unknown,
@@ -497,19 +921,28 @@ export const walkValueForTextScored = (
   if (value === null || value === undefined) {
     return null;
   }
+  if (isOpaqueRuntimeValue(value)) {
+    return null;
+  }
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     const score = scoreLiteralMatch(String(value), needle);
     // Ignore weak partial hits (date-in-itinerary etc.) as standalone answers
     if (score < 100) {
       return null;
     }
-    return { path: path || 'value', score };
+    const quality: MatchQuality =
+      score >= 1000 ? 'exact' : score >= 300 ? 'literal' : 'token-overlap';
+    return { path: path || 'value', score, quality };
   }
   if (Array.isArray(value)) {
     let best: ScoredPath | null = null;
-    const joinScore = scoreJoinedArray(value, needle);
-    if (joinScore >= 100) {
-      best = { path: path || 'value', score: joinScore };
+    const joined = scoreJoinedArray(value, needle);
+    if (joined.score >= 100) {
+      best = {
+        path: path || 'value',
+        score: joined.score,
+        quality: joined.quality,
+      };
     }
     for (let index = 0; index < Math.min(value.length, 40); index += 1) {
       const hit = walkValueForTextScored(
@@ -525,6 +958,7 @@ export const walkValueForTextScored = (
     }
     return best;
   }
+  // Prefer richer multi-field (more sibling leaves / segment cover) over a nested subset
   if (typeof value === 'object') {
     const record = value as Record<string, unknown>;
     // Prefer multi-field sibling hits (composed UI) over a single leaf
@@ -535,17 +969,32 @@ export const walkValueForTextScored = (
     }
 
     for (const [key, child] of Object.entries(record)) {
+      if (isOpaqueRuntimeKey(key) || isOpaqueRuntimeValue(child)) {
+        continue;
+      }
       const nextPath = path ? `${path}.${key}` : key;
       const keyBoost = KEY_BOOST.test(key) ? 40 : 0;
       const hit = walkValueForTextScored(child, needle, nextPath, depth + 1, maxDepth);
       if (hit) {
-        const scored = {
+        const scored: ScoredPath = {
           path: hit.path,
           score: hit.score + keyBoost,
           relatedPaths: hit.relatedPaths,
+          quality: hit.quality,
         };
-        if (!best || scored.score > best.score) {
+        if (!best) {
           best = scored;
+        } else {
+          const bestRelated = best.relatedPaths?.length ?? 0;
+          const hitRelated = scored.relatedPaths?.length ?? 0;
+          // Keep richer parent compose (regions + night + days) over nested dates-only
+          if (hitRelated < bestRelated) {
+            // keep best
+          } else if (hitRelated > bestRelated + 1) {
+            best = scored;
+          } else if (scored.score > best.score) {
+            best = scored;
+          }
         }
       }
     }
@@ -558,6 +1007,9 @@ export const walkValueForTextScored = (
       let composite = 0;
       const paths: string[] = [];
       for (const [key, child] of Object.entries(record)) {
+        if (isOpaqueRuntimeKey(key) || isOpaqueRuntimeValue(child)) {
+          continue;
+        }
         if (typeof child === 'string' || typeof child === 'number') {
           const asString = String(child);
           const date = toDateDigits(asString);
@@ -572,7 +1024,11 @@ export const walkValueForTextScored = (
         }
       }
       if (composite >= 320) {
-        const compositeHit = { path: paths[0] ?? path, score: composite + 50 };
+        const compositeHit: ScoredPath = {
+          path: paths[0] ?? path,
+          score: composite + 50,
+          quality: 'coverage',
+        };
         if (!best || compositeHit.score > best.score) {
           best = compositeHit;
         }

@@ -37,3 +37,9 @@ export {
   isDataflowProtocolMessage,
 } from './protocol';
 export type { DataflowBridge } from './protocol';
+
+export {
+  clearRegisteredQueryClients,
+  listRegisteredQueryClients,
+  registerQueryClient,
+} from './query-client-registry';

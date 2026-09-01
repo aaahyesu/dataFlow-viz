@@ -5,7 +5,7 @@ import {
   inspectDomNode,
   type InspectCandidate,
 } from '../fiber/from-dom';
-import { extractDomPickTarget, type DomPickTarget } from '../inspect/dom-value';
+import { extractDomPickTarget, pickFiberIdForDomText, type DomPickTarget } from '../inspect/dom-value';
 import type { Fiber } from '../fiber/types';
 
 export type DomPickPayload = {
@@ -121,13 +121,32 @@ export const ElementPicker = ({ active, onPick, onCancel }: ElementPickerProps) 
       const domTarget = extractDomPickTarget(target);
       const rect = domTarget.rect;
 
+      const rankedFiberId = pickFiberIdForDomText(
+        inspected.candidates.map((item) => ({
+          fiberId: item.fiberId,
+          name: item.name,
+          fiber: item.fiber,
+        })),
+        domTarget.text,
+        inspected.fiberId,
+      );
+      const rankedCandidate =
+        inspected.candidates.find((item) => item.fiberId === rankedFiberId) ?? {
+          fiberId: inspected.fiberId,
+          name: inspected.name,
+          fiber: inspected.fiber,
+        };
+      const primaryFiberId = rankedFiberId;
+      const primaryName = rankedCandidate.name;
+      const primaryFiber = rankedCandidate.fiber;
+
       const pickPayload = (fiberId: string, name: string, fiber: Fiber): void => {
         onPick({ fiberId, name, fiber, domTarget });
       };
 
       const meaningful = inspected.candidates.filter((item) => !item.isWrapper || item.score >= 15);
       if (meaningful.length <= 1 && inspected.candidates.length <= 2) {
-        pickPayload(inspected.fiberId, inspected.name, inspected.fiber);
+        pickPayload(primaryFiberId, primaryName, primaryFiber);
         return;
       }
 
@@ -135,13 +154,13 @@ export const ElementPicker = ({ active, onPick, onCancel }: ElementPickerProps) 
         rect,
         candidates: (() => {
           const list = inspected.candidates.slice(0, 12);
-          const recommendedId = inspected.fiberId;
+          const recommendedId = primaryFiberId;
           return [
             ...list.filter((item) => item.fiberId === recommendedId),
             ...list.filter((item) => item.fiberId !== recommendedId),
           ];
         })(),
-        recommendedId: inspected.fiberId,
+        recommendedId: primaryFiberId,
         clickedElement: target,
       });
       setHover(null);
