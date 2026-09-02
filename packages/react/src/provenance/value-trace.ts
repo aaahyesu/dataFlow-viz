@@ -6,7 +6,8 @@ import {
   isFrameworkContextName,
 } from '../flow/trace';
 import { findEntryByEndpointName, type RtkQueryEntry } from './rtk';
-import { formatApiCacheLabel } from './api-cache';
+import { formatApiCacheLabel, filterApiCacheDomHit } from './api-cache';
+import { rankApiCacheEntry } from './api-quality';
 import type { PropDataSource } from './resolve';
 import { findPathForTextInValue, getValueAtPath, previewValue } from './value-preview';
 import {
@@ -27,7 +28,7 @@ export type RelatedApiField = {
 export type PathConfidence = 'exact' | 'estimated';
 
 export type ValueTraceHop = {
-  kind: 'api' | 'context' | 'transform' | 'prop' | 'render';
+  kind: 'api' | 'context' | 'state' | 'transform' | 'prop' | 'render';
   label: string;
   /** response.result.productName */
   fieldPath?: string;
@@ -395,16 +396,19 @@ const pickBestRtkByDomText = (
     if (!hit || hit.score < 150) {
       continue;
     }
-    // Weak token-overlap on unrelated dictionary fields must not win globally
     if (hit.quality === 'token-overlap' && hit.score < 350) {
       continue;
     }
-    if (!best || hit.score > best.score) {
+    if (!filterApiCacheDomHit(entry, domText, hit.score, hit.quality, hit.relatedPaths)) {
+      continue;
+    }
+    const ranked = rankApiCacheEntry(entry, hit.score, hit.quality);
+    if (!best || ranked > best.score) {
       best = {
         entry,
         path: hit.path,
         relatedPaths: hit.relatedPaths,
-        score: hit.score,
+        score: ranked,
         quality: hit.quality,
       };
     }
@@ -527,6 +531,7 @@ export const buildValueTrace = (input: {
   const apiSource = sources.find(
     (source) => source.kind === 'rtk' || source.kind === 'local-hook',
   );
+  const stateSource = sources.find((source) => source.kind === 'state');
   const contextSource = sources.find((source) => source.kind === 'context');
 
   let apiEntry: RtkQueryEntry | undefined;
@@ -715,6 +720,16 @@ export const buildValueTrace = (input: {
             : undefined,
       relatedFields: relatedApiFields.length > 1 ? relatedApiFields : undefined,
       pathConfidence: relatedApiFields.length > 1 ? 'exact' : pathConfidence,
+    });
+  }
+
+  if (stateSource) {
+    hops.push({
+      kind: 'state',
+      label: stateSource.viaComponentName ?? stateSource.label,
+      fieldPath: stateSource.dataPath ?? stateSource.detail,
+      valuePreview: stateSource.valuePreview ?? previewValue(propValue),
+      componentId: stateSource.viaComponentId,
     });
   }
 

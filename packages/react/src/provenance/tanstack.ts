@@ -9,8 +9,15 @@ type QueryCacheEntryLike = {
   state?: { data?: unknown; status?: string };
 };
 
+type MutationCacheEntryLike = {
+  mutationId: number;
+  state?: { data?: unknown; variables?: unknown; status?: string };
+  options?: { mutationKey?: unknown };
+};
+
 type QueryClientLike = {
   getQueryCache: () => { getAll: () => QueryCacheEntryLike[] };
+  getMutationCache?: () => { getAll: () => MutationCacheEntryLike[] };
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -132,10 +139,45 @@ export const findQueryClientFromFibers = (fibers: Fiber[]): QueryClientLike | nu
   return null;
 };
 
+export const collectTanstackMutations = (client: QueryClientLike): RtkQueryEntry[] => {
+  const entries: RtkQueryEntry[] = [];
+  if (!client.getMutationCache) {
+    return entries;
+  }
+  let mutations: MutationCacheEntryLike[] = [];
+  try {
+    mutations = client.getMutationCache().getAll();
+  } catch {
+    return [];
+  }
+
+  for (const mutation of mutations) {
+    const data = mutation.state?.data;
+    if (data == null) {
+      continue;
+    }
+    const status = mutation.state?.status;
+    if (status && status !== 'success' && status !== 'idle') {
+      continue;
+    }
+    const mutationKey = mutation.options?.mutationKey;
+    entries.push({
+      reducerPath: 'tanstack-mutation',
+      cacheKey: `mutation_${mutation.mutationId}`,
+      endpointName: formatTanstackEndpointName(mutationKey ?? `mutation_${mutation.mutationId}`),
+      status: typeof status === 'string' ? status : undefined,
+      data,
+      originalArgs: mutation.state?.variables ?? extractTanstackArgs(mutationKey),
+    });
+  }
+
+  return entries;
+};
+
 /**
- * Collect TanStack queries from adapter registry + fiber-discovered clients.
+ * Collect TanStack queries + successful mutations from registry + fiber discovery.
  */
-export const collectAllTanstackQueries = (fibers: Fiber[]): RtkQueryEntry[] => {
+export const collectAllTanstackCaches = (fibers: Fiber[]): RtkQueryEntry[] => {
   const byKey = new Map<string, RtkQueryEntry>();
 
   const pushAll = (list: RtkQueryEntry[]) => {
@@ -145,13 +187,21 @@ export const collectAllTanstackQueries = (fibers: Fiber[]): RtkQueryEntry[] => {
   };
 
   for (const client of listRegisteredQueryClients()) {
-    pushAll(collectTanstackQueries(client as QueryClientLike));
+    const typed = client as QueryClientLike;
+    pushAll(collectTanstackQueries(typed));
+    pushAll(collectTanstackMutations(typed));
   }
 
   const fromFiber = findQueryClientFromFibers(fibers);
   if (fromFiber) {
     pushAll(collectTanstackQueries(fromFiber));
+    pushAll(collectTanstackMutations(fromFiber));
   }
 
   return Array.from(byKey.values());
 };
+
+/**
+ * @deprecated Use collectAllTanstackCaches
+ */
+export const collectAllTanstackQueries = collectAllTanstackCaches;

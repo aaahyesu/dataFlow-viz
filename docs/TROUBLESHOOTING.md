@@ -94,7 +94,7 @@ pick / 값 추적에서 자주 나는 **이슈 → 원인 → 수정 방향**.
 ### 수정 방향
 
 - adapter `start`에서 `registerQueryClient(queryClient)`  
-- react `collectAllTanstackQueries` → `matchInApiCaches` / `resolveDomMatch`  
+- react `collectAllTanstackCaches` → `matchInApiCaches` / `resolveDomMatch`  
 - dogfood: `RootProvider`처럼 **같은** `queryClient`를 Provider + adapter에 전달  
 
 ### 확인
@@ -193,6 +193,69 @@ pick 단계에서 전역 store/fiber를 과도하게 walk.
 
 - `packages/react/src/overlay/ElementPicker.tsx`
 - `packages/react/src/inspect/dom-value.ts`
+
+---
+
+## 7. 전역 dictionary RTK가 상품 카드 pick을 가로챔
+
+### 증상
+
+MO 검색 카드(`ProductCard`) pick 시 실제 데이터는 `CatalogItems` mutation + `items` state인데,  
+`getDepartureDictionary`(출발지 사전) 같은 **앱 전역 RTK**가 API hop으로 나옴.
+
+### 원인
+
+1. departure dictionary는 수십~수백 개의 짧은 문자열 배열 → `isDictionaryLikeApiData`  
+2. 화면의 `인천` 등 토큰이 dictionary entry와 token-overlap  
+3. mutation cache가 walk 대상에 없거나, prop `detail`이 조상 state에서만 reference로 연결됨
+
+### 수정 방향
+
+- `collectTanstackMutations` → `collectApiCacheEntries` (mutation `state.data` walk)  
+- `isWeakDictionaryDomMatch` / `filterApiCacheDomHit` — rich compose UI + weak overlap 기각  
+- `collectBagRelayHits` — prop 객체가 조상 `useState` / context bag에 reference로 있으면 `state` hop  
+- `matchValueToRtkQueries` — dictionary cache는 **exact reference** 일치만 허용
+
+### 확인
+
+- [ ] MO 카드 pick → API hop이 mutation endpoint(또는 해당 queryKey)인가  
+- [ ] `getDepartureDictionary` / departure dictionary가 API hop으로 나오지 않는가  
+- [ ] `state` hop에 `items` 또는 조상 hook state path가 보이는가  
+
+### 관련 파일
+
+- `packages/react/src/provenance/api-quality.ts`
+- `packages/react/src/provenance/tanstack.ts`
+- `packages/react/src/provenance/state-relay.ts`
+- `packages/react/src/provenance/resolve.ts`
+
+---
+
+## 8. mutation API인데 query cache만 검색됨
+
+### 증상
+
+`useMutation` + `setState` 패턴인데 API hop이 비어 있거나 Context/props만 표시됨.
+
+### 원인
+
+- TanStack **mutation cache**(`getMutationCache().getAll()`)를 walk하지 않음  
+- mutation 성공 후 `state.data`만 row-level API로 취급해야 함
+
+### 수정 방향
+
+- `collectTanstackMutations` — `reducerPath: 'tanstack-mutation'`, `originalArgs: variables`  
+- `rankApiCacheEntry` — mutation hit에 소폭 가산 (query 대비 row-level 데이터 우선)
+
+### 확인
+
+- [ ] mutation 성공 후 pick → API hop label에 `· tanstack mutation`  
+- [ ] payload에 mutation `variables`가 표시되는가  
+
+### 관련 파일
+
+- `packages/react/src/provenance/tanstack.ts`
+- `packages/react/src/provenance/api-cache.ts`
 
 ---
 
