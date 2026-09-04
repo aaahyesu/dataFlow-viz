@@ -35,6 +35,8 @@ export type Fiber = {
     lineNumber: number;
     columnNumber?: number;
   } | null;
+  /** React 19+: Error whose stack replaces `_debugSource` for owner/location */
+  _debugStack?: Error | null;
   _debugOwner?: Fiber | null;
   _debugHookTypes?: string[] | null;
 };

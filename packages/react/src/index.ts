@@ -15,7 +15,16 @@ export { inspectDomNode, getFiberFromNode } from './fiber/from-dom';
 export { useGraphSnapshot } from './hooks/use-graph-snapshot';
 export { traceInboundFlow, traceOutboundFlow } from './flow/trace';
 export type { ValueTraceHop } from './provenance/value-trace';
-export { buildBackendShareText } from './provenance/value-trace';
+export { resolveFiberSourceLocation } from './fiber/resolve-source';
+export {
+  buildBackendShareText,
+  buildViaChain,
+  formatDevtoolsSource,
+  formatSourceFileLabel,
+  resolveDebugSource,
+  shortFile,
+} from './provenance/value-trace';
+export type { DebugSourceLocation, ShareMeta } from './provenance/value-trace';
 export { resolvePropSources, resolveDomMatch } from './provenance/resolve';
 export type { ResolvedPropSource, PropDataSource, DomMatchInput } from './provenance/resolve';
 export { previewValue, getValueAtPath } from './provenance/value-preview';

@@ -2,9 +2,15 @@ import { useMemo, useState, type CSSProperties } from 'react';
 import type { GraphSnapshot } from '@dataflow-viz/core';
 
 import { getFiberById } from '../fiber/fiber-registry';
+import { resolveFiberSourceLocation } from '../fiber/resolve-source';
 import { resolveDomMatch, type ResolvedPropSource } from '../provenance/resolve';
 import {
   buildBackendShareText,
+  buildViaChain,
+  formatDevtoolsSource,
+  formatSourceFileLabel,
+  shortFile,
+  type DebugSourceLocation,
   type ValueTraceHop,
 } from '../provenance/value-trace';
 import type { DomPickTarget } from './dom-value';
@@ -27,6 +33,12 @@ const mono: CSSProperties = {
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   fontSize: 12,
   wordBreak: 'break-all' as const,
+};
+
+const sectionLabel: CSSProperties = {
+  fontSize: 11,
+  opacity: 0.5,
+  marginBottom: 4,
 };
 
 const hopTone = (kind: ValueTraceHop['kind']): CSSProperties => {
@@ -128,35 +140,167 @@ const TraceHopCard = ({
   </button>
 );
 
-const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
-  const [copied, setCopied] = useState(false);
-  const apiHop = hops.find((hop) => hop.kind === 'api');
-  const contextHop = hops.find((hop) => hop.kind === 'context');
-  const shareText = useMemo(() => buildBackendShareText(hops), [hops]);
-  const responsePath = (apiHop?.fieldPath ?? '').replace(/^response\./, '') || '(unknown)';
-  const pathLabel =
-    apiHop?.pathConfidence === 'estimated'
-      ? 'Response path (estimated — verify)'
-      : 'Response path';
-
-  if (!apiHop || !shareText) {
-    return null;
-  }
-
-  const onCopy = async () => {
+const copyToClipboard = async (text: string): Promise<boolean> => {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
     try {
-      await navigator.clipboard.writeText(shareText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
       const area = document.createElement('textarea');
-      area.value = shareText;
+      area.value = text;
       area.style.position = 'fixed';
       area.style.left = '-9999px';
       document.body.appendChild(area);
       area.select();
       document.execCommand('copy');
       document.body.removeChild(area);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+};
+
+const CopyIconButton = ({
+  text,
+  title,
+}: {
+  text: string;
+  title: string;
+}) => {
+  const [copied, setCopied] = useState(false);
+  const onCopy = async () => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onCopy}
+      style={{
+        flexShrink: 0,
+        border: '1px solid #3a4250',
+        borderRadius: 6,
+        background: copied ? '#2d4a2d' : '#1a1f28',
+        color: copied ? '#a8e6a0' : '#a8b4c8',
+        cursor: 'pointer',
+        padding: '4px 8px',
+        fontSize: 11,
+        fontWeight: 650,
+      }}
+    >
+      {copied ? '복사됨' : '복사'}
+    </button>
+  );
+};
+
+/** Compact source row: name + short path + copy (full path on clipboard). */
+const SourceCard = ({
+  componentName,
+  debugSource,
+  fallbackFileName,
+}: {
+  componentName: string;
+  debugSource: DebugSourceLocation | null;
+  fallbackFileName?: string;
+}) => {
+  const copyPath = debugSource
+    ? formatDevtoolsSource(debugSource)
+    : fallbackFileName || undefined;
+  const shortPath = debugSource
+    ? formatSourceFileLabel(
+        debugSource.fileName,
+        debugSource.lineNumber,
+        debugSource.columnNumber,
+      )
+    : fallbackFileName
+      ? formatSourceFileLabel(fallbackFileName) ?? shortFile(fallbackFileName)
+      : undefined;
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '8px 12px',
+        border: '1px solid #2d4a6a',
+        borderRadius: 10,
+        background: '#121820',
+      }}
+    >
+      <div style={{ fontSize: 11, opacity: 0.5, flexShrink: 0 }}>Source</div>
+      <div
+        style={{
+          flex: 1,
+          minWidth: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 2,
+        }}
+      >
+        <div
+          style={{
+            fontWeight: 700,
+            fontSize: 13,
+            color: '#e8eaed',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {componentName}
+        </div>
+        <div
+          style={{
+            ...mono,
+            color: shortPath ? '#9cdcfe' : '#8a9099',
+            fontSize: 11,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={copyPath ?? undefined}
+        >
+          {shortPath ?? '경로 없음'}
+        </div>
+      </div>
+      {copyPath && <CopyIconButton text={copyPath} title="소스 경로 복사" />}
+    </div>
+  );
+};
+
+/** Summary: click value + API (endpoint · payload · response path) + Via. */
+const SummaryCard = ({
+  pickPreview,
+  hops,
+  shareText,
+}: {
+  pickPreview: string;
+  hops: ValueTraceHop[];
+  shareText: string | null;
+}) => {
+  const [copied, setCopied] = useState(false);
+  const apiHop = hops.find((hop) => hop.kind === 'api');
+  const via = useMemo(() => buildViaChain(hops), [hops]);
+  const responsePath = (apiHop?.fieldPath ?? '').replace(/^response\./, '') || '(unknown)';
+  const pathLabel =
+    apiHop?.pathConfidence === 'estimated'
+      ? 'Response path (estimated — verify)'
+      : 'Response path';
+  const relatedCount = apiHop?.relatedFields?.length ?? 0;
+
+  const onCopy = async () => {
+    if (!shareText) {
+      return;
+    }
+    const ok = await copyToClipboard(shareText);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     }
@@ -164,68 +308,83 @@ const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
 
   return (
     <div style={{ ...card, borderColor: '#5a4a28', background: '#1a1610' }}>
+      <div style={sectionLabel}>클릭한 화면 값</div>
       <div
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-          marginBottom: 10,
+          fontSize: 16,
+          fontWeight: 650,
+          color: '#e8eaed',
+          lineHeight: 1.45,
+          wordBreak: 'break-word',
+          marginBottom: 12,
         }}
       >
-        <div>
-          <div style={{ fontSize: 12, opacity: 0.55 }}>백엔드 공유 · API / payload / path</div>
-          <div style={{ fontWeight: 700, fontSize: 15, marginTop: 4, color: '#f0d9a0' }}>
-            {apiHop.endpointName ?? apiHop.label}
-          </div>
-          {contextHop && (
-            <div style={{ fontSize: 11, opacity: 0.55, marginTop: 4 }}>
-              via Context · {contextHop.label}
-              {contextHop.fieldPath ? ` · ${contextHop.fieldPath}` : ''}
-            </div>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={onCopy}
-          style={{
-            flexShrink: 0,
-            border: '1px solid #6a5a38',
-            borderRadius: 8,
-            background: copied ? '#2d4a2d' : '#2a2418',
-            color: '#f0d9a0',
-            cursor: 'pointer',
-            padding: '8px 12px',
-            fontWeight: 650,
-            fontSize: 12,
-          }}
-        >
-          {copied ? '복사됨' : '복사'}
-        </button>
+        {pickPreview}
       </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div>
-          <div style={{ fontSize: 11, opacity: 0.5, marginBottom: 4 }}>Payload</div>
-          <pre
+      {apiHop ? (
+        <div style={{ marginBottom: via.chain ? 14 : 0 }}>
+          <div
             style={{
-              ...mono,
-              margin: 0,
-              padding: '8px 10px',
-              background: '#0d1014',
-              borderRadius: 8,
-              border: '1px solid #2a3038',
-              color: '#d7dce4',
-              maxHeight: 140,
-              overflow: 'auto',
-              whiteSpace: 'pre-wrap',
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginBottom: 8,
             }}
           >
-            {apiHop.payloadJson ?? '(unknown)'}
-          </pre>
-        </div>
-        <div>
-          <div style={{ fontSize: 11, opacity: 0.5, marginBottom: 4 }}>{pathLabel}</div>
+            <div>
+              <div style={sectionLabel}>1. API 원천</div>
+              <div style={{ fontWeight: 700, fontSize: 15, color: '#f0d9a0' }}>
+                {apiHop.endpointName ?? apiHop.label}
+              </div>
+            </div>
+            {shareText && (
+              <button
+                type="button"
+                onClick={onCopy}
+                style={{
+                  flexShrink: 0,
+                  border: '1px solid #6a5a38',
+                  borderRadius: 8,
+                  background: copied ? '#2d4a2d' : '#2a2418',
+                  color: '#f0d9a0',
+                  cursor: 'pointer',
+                  padding: '8px 12px',
+                  fontWeight: 650,
+                  fontSize: 12,
+                }}
+              >
+                {copied ? '복사됨' : 'API 복사'}
+              </button>
+            )}
+          </div>
+
+          <div style={{ marginBottom: 10 }}>
+            <div style={{ ...sectionLabel, marginBottom: 4 }}>Payload</div>
+            <pre
+              style={{
+                ...mono,
+                margin: 0,
+                padding: '8px 10px',
+                background: '#0d1014',
+                borderRadius: 8,
+                border: '1px solid #2a3038',
+                color: '#d7dce4',
+                maxHeight: 160,
+                overflow: 'auto',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {apiHop.payloadJson ?? '(unknown)'}
+            </pre>
+          </div>
+
+          <div style={{ ...sectionLabel, marginBottom: 4 }}>{pathLabel}</div>
+          <div style={{ fontSize: 10, opacity: 0.45, marginBottom: 6, lineHeight: 1.4 }}>
+            클릭한 DOM 텍스트에 나타난 필드만 표시합니다. 컴포넌트 props/API 전체 덤프가 아닙니다
+            {relatedCount >= 8 ? ' · related 최대 8개' : ''}.
+          </div>
           {apiHop.relatedFields && apiHop.relatedFields.length > 1 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {apiHop.relatedFields.map((field) => (
@@ -248,7 +407,28 @@ const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
             </div>
           )}
         </div>
-      </div>
+      ) : (
+        <div style={{ ...sectionLabel, marginBottom: 14, opacity: 0.7 }}>
+          1. API 원천 — 아직 찾지 못함
+        </div>
+      )}
+
+      {(via.chain || via.transforms.length > 0) && (
+        <div>
+          <div style={sectionLabel}>2. 전달 · 가공 경로</div>
+          {via.chain ? (
+            <div style={{ ...mono, color: '#c8d0dc', lineHeight: 1.5 }}>{via.chain}</div>
+          ) : null}
+          {via.transforms.map((transform) => (
+            <div
+              key={transform}
+              style={{ fontSize: 11, color: '#d4a5ff', marginTop: 4, opacity: 0.9 }}
+            >
+              ↳ {transform}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
@@ -275,6 +455,8 @@ export const ValueInspectPanel = ({
   nestedPath,
   onSelect,
 }: ValueInspectPanelProps) => {
+  const [detailOpen, setDetailOpen] = useState(false);
+
   const component = tree.byId.get(selectedId);
   const componentName = component?.name ?? tree.nameById.get(selectedId) ?? selectedId;
 
@@ -299,8 +481,28 @@ export const ValueInspectPanel = ({
     );
   }, [matchedProp, nestedPath, component, selectedId, pick.text, effectiveProps]);
 
-  // When match lives on a child/ancestor (e.g. Page → FeaturePanel), resolve there
   const resolveId = propMatch?.ownerFiberId ?? selectedId;
+  const ownerName =
+    propMatch?.ownerName && propMatch.ownerName !== componentName
+      ? propMatch.ownerName
+      : tree.nameById.get(resolveId) ?? tree.byId.get(resolveId)?.name ?? componentName;
+
+  const debugSource = useMemo(() => {
+    const ownerFiber = getFiberById(resolveId);
+    const fromOwner = resolveFiberSourceLocation(ownerFiber);
+    if (fromOwner) {
+      return fromOwner;
+    }
+    const selectedFiber = getFiberById(selectedId);
+    return resolveFiberSourceLocation(selectedFiber);
+  }, [resolveId, selectedId]);
+
+  const fallbackFileName =
+    tree.byId.get(resolveId)?.fileName ?? component?.fileName;
+
+  const fileLabelForShare = debugSource
+    ? formatDevtoolsSource(debugSource)
+    : fallbackFileName;
 
   const resolvedProp = useMemo((): ResolvedPropSource | null => {
     if (!propMatch?.propName) {
@@ -310,44 +512,38 @@ export const ValueInspectPanel = ({
   }, [resolveId, snapshot, tree, pick.text, propMatch]);
 
   const valueTrace = resolvedProp?.valueTrace ?? [];
+  // Detail omits API hops — already shown in summary
   const orderedTrace = useMemo(() => {
-    const api = valueTrace.filter((hop) => hop.kind === 'api');
     const state = valueTrace.filter((hop) => hop.kind === 'state');
     const ctx = valueTrace.filter((hop) => hop.kind === 'context' || hop.kind === 'transform');
     const flow = valueTrace.filter((hop) => hop.kind === 'prop' || hop.kind === 'render');
-    return [...api, ...state, ...ctx, ...flow];
+    return [...state, ...ctx, ...flow];
   }, [valueTrace]);
+
+  const shareText = useMemo(
+    () =>
+      buildBackendShareText(valueTrace, {
+        componentName: ownerName,
+        fileLabel: fileLabelForShare,
+      }),
+    [valueTrace, ownerName, fileLabelForShare],
+  );
+
   const fiberReady = !!liveProps || !!propsOverride || !!propMatch?.ownerFiberId;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 620 }}>
-      <BackendShareCard hops={valueTrace} />
+      <SourceCard
+        componentName={ownerName}
+        debugSource={debugSource}
+        fallbackFileName={fallbackFileName}
+      />
 
-      <div>
-        <div style={{ fontSize: 12, opacity: 0.55, marginBottom: 6 }}>클릭한 화면 값</div>
-        <div style={{ ...card, borderColor: '#2d4a6a' }}>
-          <div
-            style={{
-              fontSize: 16,
-              fontWeight: 650,
-              color: '#e8eaed',
-              lineHeight: 1.45,
-              wordBreak: 'break-word',
-            }}
-          >
-            {pick.preview}
-          </div>
-          <div style={{ opacity: 0.5, fontSize: 12, marginTop: 8 }}>
-            &lt;{pick.tag}&gt; · {componentName}
-            {propMatch?.ownerName && propMatch.ownerName !== componentName && (
-              <span> → 데이터: {propMatch.ownerName}</span>
-            )}
-            {propMatch?.matchKind === 'context' && propMatch.contextName && (
-              <span> · {propMatch.contextName}</span>
-            )}
-          </div>
-        </div>
-      </div>
+      <SummaryCard
+        pickPreview={pick.preview}
+        hops={valueTrace}
+        shareText={shareText}
+      />
 
       {!propMatch && (
         <div style={{ ...card, lineHeight: 1.55, fontSize: 13, opacity: 0.85 }}>
@@ -367,74 +563,111 @@ export const ValueInspectPanel = ({
 
       {propMatch && (
         <div>
-          <div style={{ fontSize: 12, opacity: 0.55, marginBottom: 6 }}>
-            값 추적 · 1순위 API 응답 → 2순위 Context/store → props → 화면
-          </div>
-          {orderedTrace.length === 0 && (
-            <div style={{ ...card, opacity: 0.8, marginBottom: 10, lineHeight: 1.55, fontSize: 13 }}>
-              prop <b>{propMatch.propName}</b>은 매칭됐지만 API/Context 출처를 아직 못 찾았습니다.
-            </div>
-          )}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
-            {orderedTrace.map((hop, index) => (
-              <div key={`${hop.kind}-${hop.label}-${hop.fieldPath ?? index}`}>
-                {index > 0 && (
+          <button
+            type="button"
+            onClick={() => setDetailOpen((open) => !open)}
+            style={{
+              width: '100%',
+              textAlign: 'left',
+              border: '1px solid #3a4250',
+              borderRadius: 10,
+              background: '#141920',
+              color: 'inherit',
+              cursor: 'pointer',
+              padding: '10px 14px',
+              fontSize: 13,
+              fontWeight: 600,
+            }}
+          >
+            {detailOpen ? '▾ 상세 접기' : '▸ 상세 펼치기'}
+            <span style={{ opacity: 0.45, fontWeight: 400, marginLeft: 8 }}>
+              전달 경로 · 매칭 prop
+            </span>
+          </button>
+
+          {detailOpen && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}>
+              <div>
+                <div style={{ fontSize: 12, opacity: 0.55, marginBottom: 6 }}>
+                  값 추적 · state → Context → props → 화면
+                </div>
+                {orderedTrace.length === 0 && (
                   <div
                     style={{
-                      textAlign: 'center',
-                      color: '#5c6578',
+                      ...card,
+                      opacity: 0.8,
+                      marginBottom: 10,
+                      lineHeight: 1.55,
                       fontSize: 13,
-                      padding: '4px 0',
                     }}
                   >
-                    ↓
+                    전달 경로 hop이 없습니다. (API는 위 요약 카드 참고)
                   </div>
                 )}
-                <TraceHopCard hop={hop} onSelect={onSelect} />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+                  {orderedTrace.map((hop, index) => (
+                    <div key={`${hop.kind}-${hop.label}-${hop.fieldPath ?? index}`}>
+                      {index > 0 && (
+                        <div
+                          style={{
+                            textAlign: 'center',
+                            color: '#5c6578',
+                            fontSize: 13,
+                            padding: '4px 0',
+                          }}
+                        >
+                          ↓
+                        </div>
+                      )}
+                      <TraceHopCard hop={hop} onSelect={onSelect} />
+                    </div>
+                  ))}
+                </div>
               </div>
-            ))}
-          </div>
-        </div>
-      )}
 
-      {propMatch && (
-        <div style={card}>
-          <div style={{ fontSize: 12, opacity: 0.55, marginBottom: 6 }}>매칭 prop</div>
-          <div style={{ fontWeight: 700, color: '#9cdcfe', fontSize: 15 }}>
-            {propMatch.matchKind === 'context'
-              ? 'context'
-              : propMatch.matchKind === 'rtk'
-                ? 'api cache'
-                : 'prop'}{' '}
-            · {propMatch.propName}
-            {propMatch.nestedPath && (
-              <span style={{ opacity: 0.5, fontWeight: 400 }}> · {propMatch.nestedPath}</span>
-            )}
-            {(propMatch.contextName || propMatch.endpointName) && (
-              <div style={{ opacity: 0.55, fontWeight: 400, fontSize: 12, marginTop: 4 }}>
-                {propMatch.endpointName ?? propMatch.contextName}
+              <div style={card}>
+                <div style={sectionLabel}>매칭 prop</div>
+                <div style={{ fontWeight: 700, color: '#9cdcfe', fontSize: 15 }}>
+                  {propMatch.matchKind === 'context'
+                    ? 'context'
+                    : propMatch.matchKind === 'rtk'
+                      ? 'api cache'
+                      : 'prop'}{' '}
+                  · {propMatch.propName}
+                  {propMatch.nestedPath && (
+                    <span style={{ opacity: 0.5, fontWeight: 400 }}> · {propMatch.nestedPath}</span>
+                  )}
+                  {(propMatch.contextName || propMatch.endpointName) && (
+                    <div style={{ opacity: 0.55, fontWeight: 400, fontSize: 12, marginTop: 4 }}>
+                      {propMatch.endpointName ?? propMatch.contextName}
+                    </div>
+                  )}
+                  {propMatch.relatedFields && propMatch.relatedFields.length > 1 && (
+                    <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {propMatch.relatedFields.map((field) => (
+                        <div
+                          key={field.path}
+                          style={{
+                            fontFamily:
+                              'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                            fontSize: 12,
+                            fontWeight: 400,
+                            color: '#d7dce4',
+                          }}
+                        >
+                          {field.path}
+                          {field.role ? (
+                            <span style={{ opacity: 0.5 }}> · {field.role}</span>
+                          ) : null}
+                          {field.value !== undefined ? ` = ${field.value}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-            {propMatch.relatedFields && propMatch.relatedFields.length > 1 && (
-              <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {propMatch.relatedFields.map((field) => (
-                  <div
-                    key={field.path}
-                    style={{
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-                      fontSize: 12,
-                      fontWeight: 400,
-                      color: '#d7dce4',
-                    }}
-                  >
-                    {field.path}
-                    {field.role ? <span style={{ opacity: 0.5 }}> · {field.role}</span> : null}
-                    {field.value !== undefined ? ` = ${field.value}` : ''}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
     </div>

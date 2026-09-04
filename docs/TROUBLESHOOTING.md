@@ -251,11 +251,78 @@ MO 검색 카드(`ProductCard`) pick 시 실제 데이터는 `CatalogItems` muta
 
 - [ ] mutation 성공 후 pick → API hop label에 `· tanstack mutation`  
 - [ ] payload에 mutation `variables`가 표시되는가  
+- [ ] `mutationKey`/`meta` 없이도 fetch path(예: `/api/catalog/...`)로 보이는가 (`fetchAdapter` 장착만)
+
+### 참고
+
+- **호스트 도메인 수정 불필요.** 범용 라이브러리는 `mutationKey`/`meta.endpointName`에 의존하지 않는다.
+- `adapter-fetch`가 완료된 fetch의 method/url/body/response를 registry에 남기고,  
+  `findHttpCallForMutation(variables, { data })`가 body 또는 response deep-equal로 path를 붙인다.
+- 표시 우선순위: **HTTP path** → (있으면) meta → mutationKey → `mutation_N`
+- `mutation_N`만 보이면: fetchAdapter 미장착, retain 창(60s) 밖, 또는 body/response 상관 실패. 
 
 ### 관련 파일
 
 - `packages/react/src/provenance/tanstack.ts`
 - `packages/react/src/provenance/api-cache.ts`
+
+---
+
+## 9. 컴포넌트 파일 경로가 안 나옴
+
+### 증상
+
+Source 카드에 경로가 비어 있거나, React DevTools에는 `FeaturePanel/index.tsx:54`가 보이는데 우리 툴만 못 찾음.
+
+### 원인
+
+호스트 앱은 **React 19**. React 19에서 Fiber `_debugSource`가 **제거**됐고, DevTools는 `_debugStack`(Error) / 컴포넌트 함수 스택 프레임으로 경로를 구한다.  
+구버전처럼 `_debugSource`만 읽으면 항상 miss.
+
+### 수정 방향
+
+- `resolveFiberSourceLocation`: `_debugSource`(legacy) → `_debugStack` 파싱 → 컴포넌트 함수 프레임 캡처
+- Source 카드 복사 형식은 DevTools와 동일 (`file:line:col`)
+
+### 확인
+
+- [ ] React 19 DEV에서 FeaturePanel pick → Source에 `…/FeaturePanel/index.tsx:54:…`
+- [ ] 복사 버튼으로 경로 클립보드 복사
+
+### 관련 파일
+
+- `packages/react/src/fiber/resolve-source.ts`
+- `packages/react/src/inspect/ValueInspectPanel.tsx`
+
+---
+
+## 10. 상품 제목 pick인데 night/days(박·일)가 related로 붙음
+
+### 증상
+
+제목 전체(`title` 등과 exact 일치)를 클릭했는데 Response path에 `date.night=3`, `date.days=5`가 같이 나옴.
+
+### 원인
+
+호스트 앱 필드명 하드코딩이 아님.  
+제목 문자열 안의 `3박5일` 숫자 토큰이, 같은 API 객체의 작은 정수 leaf(`night`/`days`)와 **sibling multi-field**로 묶임.  
+또한 related 개수가 많은 multi-field가 exact leaf보다 우선되던 비교 버그가 있었음.
+
+### 수정 방향
+
+- `pruneRedundantNumericRelated` — exact(거의 전체) 문자열 leaf가 있으면 그 안의 작은 숫자는 related에서 제거  
+- exact/literal leaf(`score ≥ 1000`)가 multi-field보다 우선  
+- Via에서 React hook `deps` / Next page tree path 차단
+
+### 확인
+
+- [ ] 제목만 클릭 → `result.title`(또는 해당 문자열 leaf)만  
+- [ ] `night`/`days`는 `|` 로 합쳐진 박·일 UI를 찍을 때만  
+
+### 관련 파일
+
+- `packages/react/src/provenance/text-match.ts`
+- `packages/react/src/provenance/state-relay.ts`
 
 ---
 

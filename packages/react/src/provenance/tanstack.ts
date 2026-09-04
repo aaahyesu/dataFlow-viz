@@ -1,4 +1,8 @@
-import { listRegisteredQueryClients } from '@dataflow-viz/core';
+import {
+  findHttpCallForMutation,
+  formatHttpCallEndpoint,
+  listRegisteredQueryClients,
+} from '@dataflow-viz/core';
 
 import { ContextProvider, type Fiber } from '../fiber/types';
 import type { RtkQueryEntry } from './rtk';
@@ -12,7 +16,11 @@ type QueryCacheEntryLike = {
 type MutationCacheEntryLike = {
   mutationId: number;
   state?: { data?: unknown; variables?: unknown; status?: string };
-  options?: { mutationKey?: unknown };
+  options?: {
+    mutationKey?: unknown;
+    mutationFn?: { name?: string };
+    meta?: Record<string, unknown>;
+  };
 };
 
 type QueryClientLike = {
@@ -161,13 +169,32 @@ export const collectTanstackMutations = (client: QueryClientLike): RtkQueryEntry
       continue;
     }
     const mutationKey = mutation.options?.mutationKey;
+    const meta = mutation.options?.meta;
+    const metaLabel =
+      typeof meta?.endpointName === 'string'
+        ? meta.endpointName
+        : typeof meta?.label === 'string'
+          ? meta.label
+          : typeof meta?.name === 'string'
+            ? meta.name
+            : undefined;
+    const fnName = mutation.options?.mutationFn?.name;
+    const namedFn =
+      fnName && fnName !== 'mutationFn' && !fnName.startsWith('bound ') ? fnName : undefined;
+    const variables = mutation.state?.variables ?? extractTanstackArgs(mutationKey);
+    // Host-agnostic: prefer real HTTP path from fetch registry over TanStack keys.
+    const httpCall = findHttpCallForMutation(variables, { data });
+    const httpLabel = httpCall ? formatHttpCallEndpoint(httpCall) : undefined;
+    const endpointName = formatTanstackEndpointName(
+      httpLabel ?? metaLabel ?? mutationKey ?? namedFn ?? `mutation_${mutation.mutationId}`,
+    );
     entries.push({
       reducerPath: 'tanstack-mutation',
       cacheKey: `mutation_${mutation.mutationId}`,
-      endpointName: formatTanstackEndpointName(mutationKey ?? `mutation_${mutation.mutationId}`),
+      endpointName,
       status: typeof status === 'string' ? status : undefined,
       data,
-      originalArgs: mutation.state?.variables ?? extractTanstackArgs(mutationKey),
+      originalArgs: variables,
     });
   }
 

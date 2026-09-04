@@ -84,10 +84,14 @@ export const rankApiCacheEntry = (
   quality?: string,
 ): number => {
   let rank = score;
-  if (entry.reducerPath === 'tanstack-mutation') {
+  const unnamedMutation = /^mutation_\d+$/i.test(entry.endpointName);
+  if (entry.reducerPath === 'tanstack-mutation' && !unnamedMutation) {
     rank += 80;
   } else if (entry.reducerPath === 'tanstack') {
     rank += 40;
+  } else if (unnamedMutation) {
+    // Prefer named RTK/TQ caches over anonymous mutation_N when scores tie
+    rank -= 60;
   }
   if (isDictionaryLikeApiData(entry.data)) {
     rank -= 220;
