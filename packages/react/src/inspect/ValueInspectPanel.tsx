@@ -122,8 +122,13 @@ const TraceHopCard = ({
 const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
   const [copied, setCopied] = useState(false);
   const apiHop = hops.find((hop) => hop.kind === 'api');
+  const contextHop = hops.find((hop) => hop.kind === 'context');
   const shareText = useMemo(() => buildBackendShareText(hops), [hops]);
   const responsePath = (apiHop?.fieldPath ?? '').replace(/^response\./, '') || '(unknown)';
+  const pathLabel =
+    apiHop?.pathConfidence === 'estimated'
+      ? 'Response path (estimated — verify)'
+      : 'Response path';
 
   if (!apiHop || !shareText) {
     return null;
@@ -164,6 +169,12 @@ const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
           <div style={{ fontWeight: 700, fontSize: 15, marginTop: 4, color: '#f0d9a0' }}>
             {apiHop.endpointName ?? apiHop.label}
           </div>
+          {contextHop && (
+            <div style={{ fontSize: 11, opacity: 0.55, marginTop: 4 }}>
+              via Context · {contextHop.label}
+              {contextHop.fieldPath ? ` · ${contextHop.fieldPath}` : ''}
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -205,7 +216,7 @@ const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
           </pre>
         </div>
         <div>
-          <div style={{ fontSize: 11, opacity: 0.5, marginBottom: 4 }}>Response path</div>
+          <div style={{ fontSize: 11, opacity: 0.5, marginBottom: 4 }}>{pathLabel}</div>
           {apiHop.relatedFields && apiHop.relatedFields.length > 1 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {apiHop.relatedFields.map((field) => (
@@ -218,7 +229,14 @@ const BackendShareCard = ({ hops }: { hops: ValueTraceHop[] }) => {
               ))}
             </div>
           ) : (
-            <div style={{ ...mono, color: '#9cdcfe' }}>{responsePath}</div>
+            <div
+              style={{
+                ...mono,
+                color: apiHop.pathConfidence === 'estimated' ? '#e6c07b' : '#9cdcfe',
+              }}
+            >
+              {responsePath}
+            </div>
           )}
         </div>
       </div>
@@ -283,6 +301,14 @@ export const ValueInspectPanel = ({
   }, [resolveId, snapshot, tree, pick.text, propMatch]);
 
   const valueTrace = resolvedProp?.valueTrace ?? [];
+  const orderedTrace = useMemo(() => {
+    const api = valueTrace.filter((hop) => hop.kind === 'api');
+    const state = valueTrace.filter(
+      (hop) => hop.kind === 'context' || hop.kind === 'transform',
+    );
+    const flow = valueTrace.filter((hop) => hop.kind === 'prop' || hop.kind === 'render');
+    return [...api, ...state, ...flow];
+  }, [valueTrace]);
   const fiberReady = !!liveProps || !!propsOverride || !!propMatch?.ownerFiberId;
 
   return (
@@ -334,15 +360,15 @@ export const ValueInspectPanel = ({
       {propMatch && (
         <div>
           <div style={{ fontSize: 12, opacity: 0.55, marginBottom: 6 }}>
-            값 추적 · API 필드 → props → 화면
+            값 추적 · 1순위 API 응답 → 2순위 Context/store → props → 화면
           </div>
-          {valueTrace.length === 0 && (
+          {orderedTrace.length === 0 && (
             <div style={{ ...card, opacity: 0.8, marginBottom: 10, lineHeight: 1.55, fontSize: 13 }}>
               prop <b>{propMatch.propName}</b>은 매칭됐지만 API/Context 출처를 아직 못 찾았습니다.
             </div>
           )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
-            {valueTrace.map((hop, index) => (
+            {orderedTrace.map((hop, index) => (
               <div key={`${hop.kind}-${hop.label}-${hop.fieldPath ?? index}`}>
                 {index > 0 && (
                   <div

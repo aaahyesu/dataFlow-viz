@@ -1,10 +1,21 @@
 import type { GraphSnapshot, PropEdge } from '@dataflow-viz/core';
 
 import { getFiberById } from '../fiber/fiber-registry';
+import {
+  isAmbiguousRelayPropName,
+  isFrameworkContextName,
+} from '../flow/trace';
 import { findEntryByEndpointName, type RtkQueryEntry } from './rtk';
+import { formatApiCacheLabel } from './api-cache';
 import type { PropDataSource } from './resolve';
 import { findPathForTextInValue, getValueAtPath, previewValue } from './value-preview';
-import { walkValueForTextScored } from './text-match';
+import {
+  isStrongMatchQuality,
+  isOpaqueRuntimeKey,
+  isOpaqueRuntimeValue,
+  walkValueForTextScored,
+  type MatchQuality,
+} from './text-match';
 
 export type RelatedApiField = {
   role?: string;
@@ -13,13 +24,15 @@ export type RelatedApiField = {
   responseJson?: string;
 };
 
+export type PathConfidence = 'exact' | 'estimated';
+
 export type ValueTraceHop = {
   kind: 'api' | 'context' | 'transform' | 'prop' | 'render';
   label: string;
   /** response.result.productName */
   fieldPath?: string;
   valuePreview?: string;
-  /** sort / mapper / ?? [] 등 */
+  /** sort / mapper / ?? [] 등 — only when there is real evidence */
   transform?: string;
   componentId?: string;
   /** RTK endpoint name (api hop) */
@@ -30,6 +43,11 @@ export type ValueTraceHop = {
   responseJson?: string;
   /** multiple API leaves composing one UI string */
   relatedFields?: RelatedApiField[];
+  /**
+   * How sure we are about fieldPath (host-agnostic).
+   * exact: leaf value + name evidence; estimated: text/token walk — do not treat as proven mapper.
+   */
+  pathConfidence?: PathConfidence;
 };
 
 type RelatedMatchField = {
@@ -79,7 +97,13 @@ const guessPathFromLeaf = (root: unknown, preferredLeaf: string, maxDepth = 8): 
       return;
     }
     if (typeof value === 'object') {
+      if (isOpaqueRuntimeValue(value)) {
+        return;
+      }
       for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        if (isOpaqueRuntimeKey(key) || isOpaqueRuntimeValue(child)) {
+          continue;
+        }
         const next = path ? `${path}.${key}` : key;
         if (key.toLowerCase() === pref) {
           found = next;
@@ -169,6 +193,9 @@ const getPropPassInfo = (
 const isNoiseName = (name: string): boolean =>
   NOISE_COMPONENT.test(name) || name === 'Root' || name.startsWith('fiber_');
 
+const isRelayNoiseName = (name: string): boolean =>
+  isNoiseName(name) || isFrameworkContextName(name);
+
 /** Find path of an exact leaf value; prefer keys matching role/leaf name. */
 const findPathForExactValue = (
   root: unknown,
@@ -187,6 +214,9 @@ const findPathForExactValue = (
         value === expected ||
         (typeof expected === 'number' && Number(value) === expected) ||
         (typeof expected === 'string' && String(value) === expected) ||
+        (typeof expected === 'string' &&
+          typeof value === 'string' &&
+          normalizeComparableString(value) === normalizeComparableString(expected)) ||
         (typeof expected === 'number' &&
           typeof value === 'string' &&
           value.trim() !== '' &&
@@ -236,7 +266,13 @@ const findPathForExactValue = (
       return;
     }
     if (typeof value === 'object') {
+      if (isOpaqueRuntimeValue(value)) {
+        return;
+      }
       for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        if (isOpaqueRuntimeKey(key) || isOpaqueRuntimeValue(child)) {
+          continue;
+        }
         walk(child, path ? `${path}.${key}` : key, depth + 1);
       }
     }
@@ -250,6 +286,90 @@ const findPathForExactValue = (
   return state.best?.path ?? null;
 };
 
+const normalizeComparableString = (value: unknown): string => {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  return String(value).replace(/\s+/g, ' ').trim();
+};
+
+const valuesMatch = (left: unknown, right: unknown): boolean => {
+  if (left === right) {
+    return true;
+  }
+  if (typeof left === 'string' && typeof right === 'string') {
+    return normalizeComparableString(left) === normalizeComparableString(right);
+  }
+  return String(left) === String(right);
+};
+
+/** Host-agnostic synonyms (tags ↔ hashtags, etc.) */
+const leafNameCandidates = (preferredLeaf?: string): string[] => {
+  if (!preferredLeaf) {
+    return [];
+  }
+  const lower = preferredLeaf.toLowerCase();
+  const synonyms: Record<string, string[]> = {
+    tags: ['hashtags', 'tagList', 'hashTags'],
+    hashtags: ['tags', 'tagList', 'hashTags'],
+  };
+  const extra = synonyms[lower] ?? [];
+  return [preferredLeaf, ...extra.filter((item) => item !== preferredLeaf)];
+};
+
+const resolveApiFieldPath = (
+  apiData: unknown,
+  leafValue: unknown,
+  preferredLeaf?: string,
+): { path: string; confidence: PathConfidence } | null => {
+  if (apiData == null || leafValue === undefined || leafValue === null) {
+    return null;
+  }
+
+  const leaves = leafNameCandidates(preferredLeaf);
+  for (const leaf of leaves) {
+    const path = findPathForExactValue(apiData, leafValue, leaf);
+    if (path) {
+      return { path, confidence: 'exact' };
+    }
+  }
+  if (!preferredLeaf) {
+    const path = findPathForExactValue(apiData, leafValue, undefined);
+    if (path) {
+      return { path, confidence: 'exact' };
+    }
+  }
+
+  for (const leaf of leaves) {
+    const guessed = guessPathFromLeaf(apiData, leaf);
+    if (!guessed) {
+      continue;
+    }
+    const at = getValueAtPath(apiData, guessed);
+    if (valuesMatch(at, leafValue)) {
+      return { path: guessed, confidence: 'exact' };
+    }
+    if (typeof at === 'string' && typeof leafValue === 'string' && at.length > 0) {
+      return { path: guessed, confidence: 'estimated' };
+    }
+  }
+
+  return null;
+};
+
+const formatApiHopFieldPath = (
+  apiFieldPath: string | undefined,
+  propLeafName?: string,
+): string | undefined => {
+  if (apiFieldPath) {
+    return `response.${apiFieldPath.replace(/^response\./, '')}`;
+  }
+  if (propLeafName) {
+    return `(unresolved — expected response.*.${propLeafName})`;
+  }
+  return undefined;
+};
+
 const pickBestRtkByDomText = (
   queries: RtkQueryEntry[],
   domText: string,
@@ -258,12 +378,14 @@ const pickBestRtkByDomText = (
   path?: string;
   relatedPaths?: RelatedMatchField[];
   score: number;
+  quality?: MatchQuality;
 } | null => {
   let best: {
     entry: RtkQueryEntry;
     path?: string;
     relatedPaths?: RelatedMatchField[];
     score: number;
+    quality?: MatchQuality;
   } | null = null;
   for (const entry of queries) {
     if (entry.data == null) {
@@ -273,16 +395,103 @@ const pickBestRtkByDomText = (
     if (!hit || hit.score < 150) {
       continue;
     }
+    // Weak token-overlap on unrelated dictionary fields must not win globally
+    if (hit.quality === 'token-overlap' && hit.score < 350) {
+      continue;
+    }
     if (!best || hit.score > best.score) {
       best = {
         entry,
         path: hit.path,
         relatedPaths: hit.relatedPaths,
         score: hit.score,
+        quality: hit.quality,
       };
     }
   }
   return best;
+};
+
+const resolveLeafPropValue = (
+  propValue: unknown,
+  propName: string,
+  nestedPropPath?: string,
+): unknown => {
+  if (!nestedPropPath || propValue == null || typeof propValue !== 'object') {
+    return propValue;
+  }
+  const nestedKey = nestedPropPath.startsWith(`${propName}.`)
+    ? nestedPropPath.slice(propName.length + 1)
+    : nestedPropPath.includes('.')
+      ? nestedPropPath.split('.').slice(1).join('.')
+      : nestedPropPath;
+  if (!nestedKey) {
+    return propValue;
+  }
+  return getValueAtPath(propValue, nestedKey);
+};
+
+/**
+ * Context/prop bags are often filled from an API once to avoid refetch.
+ * Find that API by exact leaf value + preferred field name (host-agnostic).
+ */
+const findRtkByExactLeafValue = (
+  queries: RtkQueryEntry[],
+  value: unknown,
+  preferredLeaf?: string,
+): { entry: RtkQueryEntry; path: string; confidence: PathConfidence } | null => {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (
+    typeof value !== 'string' &&
+    typeof value !== 'number' &&
+    typeof value !== 'boolean'
+  ) {
+    return null;
+  }
+  if (typeof value === 'string' && value.trim().length < 2) {
+    return null;
+  }
+
+  let best: {
+    entry: RtkQueryEntry;
+    path: string;
+    confidence: PathConfidence;
+    score: number;
+  } | null = null;
+
+  for (const entry of queries) {
+    if (entry.data == null) {
+      continue;
+    }
+    const resolved = resolveApiFieldPath(entry.data, value, preferredLeaf);
+    if (!resolved) {
+      continue;
+    }
+    const leaf = resolved.path.split('.').pop()?.replace(/\[\d+\]/g, '') ?? '';
+    let score = resolved.confidence === 'exact' ? 400 : 200;
+    if (preferredLeaf) {
+      const pref = preferredLeaf.toLowerCase();
+      const leafLower = leaf.toLowerCase();
+      if (leafLower === pref) {
+        score += 300;
+      } else if (leafNameCandidates(preferredLeaf).some((item) => item.toLowerCase() === leafLower)) {
+        score += 220;
+      }
+    }
+    if (!best || score > best.score) {
+      best = {
+        entry,
+        path: resolved.path,
+        confidence: resolved.confidence,
+        score,
+      };
+    }
+  }
+  return best
+    ? { entry: best.entry, path: best.path, confidence: best.confidence }
+    : null;
 };
 
 export const buildValueTrace = (input: {
@@ -323,6 +532,11 @@ export const buildValueTrace = (input: {
   let apiEntry: RtkQueryEntry | undefined;
   let apiFieldPath: string | undefined = apiSource ? parseDataPathFromSource(apiSource) : undefined;
   let relatedFromRtk: RelatedMatchField[] | undefined;
+  let pathConfidence: PathConfidence = apiFieldPath ? 'exact' : 'estimated';
+
+  const propLeafName =
+    nestedPropPath?.split('.').pop()?.replace(/\[\d+\]/g, '') ?? propName;
+  const leafPropValue = resolveLeafPropValue(propValue, propName, nestedPropPath);
 
   if (apiSource?.sourceId) {
     apiEntry = rtkQueries.find(
@@ -336,33 +550,66 @@ export const buildValueTrace = (input: {
     }
   }
 
-  // Generic fallback: locate API by full screen text (not only by matched prop leaf)
-  if (domText.trim().length >= 2) {
-    const byText = pickBestRtkByDomText(rtkQueries, domText);
-    if (byText) {
-      const shouldPreferText = !apiEntry || byText.score >= 200;
-      if (shouldPreferText) {
-        // Keep existing entry if same endpoint; otherwise upgrade when text match is strong
-        if (!apiEntry || byText.score >= (apiFieldPath ? 250 : 150)) {
-          apiEntry = byText.entry;
-          if (byText.path) {
-            apiFieldPath = byText.path;
-          }
-          relatedFromRtk = byText.relatedPaths;
-        }
-      } else if (apiEntry && byText.entry.endpointName === apiEntry.endpointName) {
-        if (!apiFieldPath && byText.path) {
-          apiFieldPath = byText.path;
-        }
-        relatedFromRtk = byText.relatedPaths ?? relatedFromRtk;
+  // Resolve API field path from screen leaf value + name (tags ↔ hashtags synonyms)
+  if (apiEntry?.data != null && leafPropValue !== undefined && leafPropValue !== null) {
+    const resolved = resolveApiFieldPath(apiEntry.data, leafPropValue, propLeafName);
+    if (resolved) {
+      apiFieldPath = resolved.path;
+      pathConfidence = resolved.confidence;
+    }
+  }
+
+  if (
+    leafPropValue !== undefined &&
+    leafPropValue !== null &&
+    (!apiFieldPath || pathConfidence !== 'exact')
+  ) {
+    const byExact = findRtkByExactLeafValue(rtkQueries, leafPropValue, propLeafName);
+    if (byExact) {
+      const canReplace =
+        !apiEntry ||
+        !apiFieldPath ||
+        pathConfidence !== 'exact' ||
+        byExact.confidence === 'exact' ||
+        byExact.entry.endpointName === apiEntry.endpointName;
+      if (canReplace) {
+        apiEntry = byExact.entry;
+        apiFieldPath = byExact.path;
+        pathConfidence = byExact.confidence;
       }
     }
   }
 
-  if (apiEntry?.data && domText.trim().length >= 2) {
-    const textPath = findPathForTextInValue(apiEntry.data, domText);
-    if (textPath && !apiFieldPath) {
-      apiFieldPath = textPath;
+  // Text walk only when leaf path is still unknown
+  if (!apiFieldPath && domText.trim().length >= 2) {
+    const byText = pickBestRtkByDomText(rtkQueries, domText);
+    if (byText) {
+      const strongText = isStrongMatchQuality(byText.quality) || byText.score >= 900;
+      if (!apiEntry) {
+        apiEntry = byText.entry;
+      }
+      if (byText.path && strongText && byText.entry.endpointName === apiEntry?.endpointName) {
+        const textLeaf = byText.path.split('.').pop()?.replace(/\[\d+\]/g, '') ?? '';
+        const leafOk =
+          !propLeafName ||
+          textLeaf.toLowerCase() === propLeafName.toLowerCase() ||
+          leafNameCandidates(propLeafName).some(
+            (item) => item.toLowerCase() === textLeaf.toLowerCase(),
+          );
+        if (leafOk) {
+          apiFieldPath = byText.path;
+          pathConfidence = byText.quality === 'exact' ? 'exact' : 'estimated';
+        }
+      }
+      relatedFromRtk = byText.relatedPaths;
+    }
+  }
+
+  if (!apiFieldPath && apiEntry?.data && propLeafName) {
+    const inferred = resolveApiFieldPath(apiEntry.data, leafPropValue, propLeafName);
+    if (inferred) {
+      apiFieldPath = inferred.path;
+      pathConfidence = inferred.confidence;
     }
   }
 
@@ -384,11 +631,23 @@ export const buildValueTrace = (input: {
         field.value !== undefined
           ? findPathForExactValue(apiEntry.data, field.value, leaf)
           : null;
-      // Prefer real API path; fall back to leaf-qualified path without wrong collisions
-      const path = (apiPath ?? (leaf ? guessPathFromLeaf(apiEntry.data, leaf) : null) ?? field.path).replace(
-        /^response\./,
-        '',
-      );
+      let path = apiPath;
+      if (!path && leaf) {
+        const guessed = guessPathFromLeaf(apiEntry.data, leaf);
+        if (guessed && field.value !== undefined) {
+          const atGuess = getValueAtPath(apiEntry.data, guessed);
+          if (atGuess === field.value || String(atGuess) === String(field.value)) {
+            path = guessed;
+          }
+        } else if (guessed && field.value === undefined) {
+          path = guessed;
+        }
+      }
+      // Do not fall back to prop path as if it were an API path
+      if (!path) {
+        continue;
+      }
+      path = path.replace(/^response\./, '');
       if (seenPaths.has(path)) {
         continue;
       }
@@ -396,9 +655,7 @@ export const buildValueTrace = (input: {
       if (field.value !== undefined) {
         seenValues.add(valueKey);
       }
-      const at = apiPath
-        ? getValueAtPath(apiEntry.data, apiPath)
-        : getValueAtPath(apiEntry.data, path) ?? field.value;
+      const at = getValueAtPath(apiEntry.data, path) ?? field.value;
       relatedApiFields.push({
         role: leaf,
         fieldPath: path,
@@ -410,9 +667,9 @@ export const buildValueTrace = (input: {
 
   if (apiSource || apiEntry) {
     const atPath =
-      apiFieldPath !== undefined && apiFieldPath !== '' && apiEntry
+      apiFieldPath && apiEntry
         ? getValueAtPath(apiEntry.data, apiFieldPath)
-        : apiEntry?.data;
+        : undefined;
     const argsPreview =
       apiEntry?.originalArgs && typeof apiEntry.originalArgs === 'object'
         ? previewValue(apiEntry.originalArgs, 64)
@@ -420,20 +677,25 @@ export const buildValueTrace = (input: {
     const fieldPath =
       relatedApiFields.length > 1
         ? relatedApiFields.map((item) => item.fieldPath).join(' · ')
-        : apiFieldPath !== undefined && apiFieldPath !== ''
-          ? `response.${apiFieldPath}`
-          : apiEntry
-            ? 'response'
-            : undefined;
+        : formatApiHopFieldPath(apiFieldPath, propLeafName);
+
+    const screenLeafPreview =
+      leafPropValue !== undefined && leafPropValue !== null
+        ? previewValue(leafPropValue, 200)
+        : domText.trim().length >= 2
+          ? previewValue(domText.trim(), 200)
+          : previewValue(atPath);
 
     hops.push({
       kind: 'api',
-      label: apiSource?.label ?? (apiEntry ? apiEntry.endpointName : 'API'),
+      label:
+        apiSource?.label ??
+        (apiEntry ? formatApiCacheLabel(apiEntry) : 'API'),
       fieldPath,
       valuePreview:
         relatedApiFields.length > 1
           ? relatedApiFields.map((item) => `${item.role}=${item.valuePreview}`).join(' · ')
-          : previewValue(atPath),
+          : screenLeafPreview,
       transform: argsPreview ? `args ${argsPreview}` : undefined,
       endpointName: apiEntry?.endpointName ?? apiSource?.label?.split(' · ')[0]?.trim(),
       payloadJson:
@@ -448,8 +710,11 @@ export const buildValueTrace = (input: {
               ),
               4000,
             )
-          : prettyJson(atPath, 4000),
+          : atPath !== undefined
+            ? prettyJson(atPath, 4000)
+            : undefined,
       relatedFields: relatedApiFields.length > 1 ? relatedApiFields : undefined,
+      pathConfidence: relatedApiFields.length > 1 ? 'exact' : pathConfidence,
     });
   }
 
@@ -464,7 +729,41 @@ export const buildValueTrace = (input: {
       ? `context.${nestedPropPath}`
       : `context.${propName}`;
 
-    // Walk context dependencies looking for packageDetail / data
+    // Resolve preview from context bag (host-agnostic: propName / nested path / text)
+    const fillFromBag = (bag: unknown, bagLabel: string): boolean => {
+      if (bag == null) {
+        return false;
+      }
+      if (nestedPropPath?.startsWith(`${bagLabel}.`)) {
+        const nestedKey = nestedPropPath.slice(bagLabel.length + 1);
+        ctxPath = `context.${bagLabel}.${nestedKey}`;
+        ctxPreview = previewValue(getValueAtPath(bag, nestedKey));
+        return true;
+      }
+      if (nestedPropPath && bagLabel === propName) {
+        const nestedKey = nestedPropPath.startsWith(`${propName}.`)
+          ? nestedPropPath.slice(propName.length + 1)
+          : nestedPropPath;
+        ctxPath = nestedKey ? `context.${propName}.${nestedKey}` : `context.${propName}`;
+        ctxPreview = previewValue(nestedKey ? getValueAtPath(bag, nestedKey) : bag);
+        return true;
+      }
+      if (leafPropValue !== undefined && leafPropValue !== null) {
+        ctxPath = nestedPropPath ? `context.${nestedPropPath}` : `context.${bagLabel}`;
+        ctxPreview = previewValue(leafPropValue);
+        return true;
+      }
+      if (domText.trim().length >= 2) {
+        const path = findPathForTextInValue(bag, domText);
+        ctxPath = path ? `context.${bagLabel}.${path}` : `context.${bagLabel}`;
+        ctxPreview = previewValue(path ? getValueAtPath(bag, path) : bag);
+        return true;
+      }
+      ctxPath = `context.${bagLabel}`;
+      ctxPreview = previewValue(bag);
+      return true;
+    };
+
     let cursor = ctxFiber?.dependencies?.firstContext ?? null;
     let guard = 0;
     while (cursor && guard < 16) {
@@ -472,49 +771,22 @@ export const buildValueTrace = (input: {
       const ctxValue = cursor.context._currentValue;
       if (ctxValue && typeof ctxValue === 'object') {
         const record = ctxValue as Record<string, unknown>;
-        if ('packageDetail' in record && record.packageDetail != null) {
-          const detail = record.packageDetail;
-          if (nestedPropPath?.startsWith('packageDetail.')) {
-            const nestedKey = nestedPropPath.slice('packageDetail.'.length);
-            ctxPath = `context.packageDetail.${nestedKey}`;
-            ctxPreview = previewValue(getValueAtPath(detail, nestedKey));
-          } else if (domText.trim().length >= 2) {
-            const path = findPathForTextInValue(detail, domText);
-            ctxPath = path ? `context.packageDetail.${path}` : 'context.packageDetail';
-            ctxPreview = previewValue(path ? getValueAtPath(detail, path) : detail);
-          } else {
-            ctxPath = 'context.packageDetail';
-            ctxPreview = previewValue(detail);
-          }
-          break;
-        }
         if (propName in record && record[propName] != null) {
-          const bag = record[propName];
-          if (nestedPropPath?.startsWith(`${propName}.`)) {
-            const nestedKey = nestedPropPath.slice(propName.length + 1);
-            ctxPath = `context.${propName}.${nestedKey}`;
-            ctxPreview = previewValue(getValueAtPath(bag, nestedKey));
-          } else if (domText.trim().length >= 2) {
-            const path = findPathForTextInValue(bag, domText);
-            ctxPath = path ? `context.${propName}.${path}` : `context.${propName}`;
-            ctxPreview = previewValue(path ? getValueAtPath(bag, path) : bag);
-          } else {
-            ctxPath = `context.${propName}`;
-            ctxPreview = previewValue(bag);
-          }
+          fillFromBag(record[propName], propName);
           break;
         }
+        // Common cache bag key used by many apps (React Query style, etc.)
         if ('data' in record && record.data != null) {
-          const data = record.data;
-          if (domText.trim().length >= 2) {
-            const path = findPathForTextInValue(data, domText);
-            ctxPath = path ? `context.data.${path}` : 'context.data';
-            ctxPreview = previewValue(path ? getValueAtPath(data, path) : data);
-          } else {
-            ctxPath = 'context.data';
-            ctxPreview = previewValue(data);
-          }
+          fillFromBag(record.data, 'data');
           break;
+        }
+        if (domText.trim().length >= 2) {
+          const path = findPathForTextInValue(ctxValue, domText);
+          if (path) {
+            ctxPath = `context.${path}`;
+            ctxPreview = previewValue(getValueAtPath(ctxValue, path));
+            break;
+          }
         }
       }
       cursor = cursor.next as typeof cursor;
@@ -529,33 +801,33 @@ export const buildValueTrace = (input: {
     });
   }
 
-  // Detect transform when API field leaf name ≠ prop / nested leaf name
-  if (apiFieldPath && nestedPropPath) {
-    const apiLeaf = apiFieldPath.split('.').pop()?.replace(/\[\d+\]/g, '') ?? '';
-    const propLeaf = nestedPropPath.split('.').pop()?.replace(/\[\d+\]/g, '') ?? propName;
-    if (apiLeaf && propLeaf && apiLeaf !== propLeaf) {
-      const originName =
-        sources.find((source) => source.kind === 'parent')?.viaComponentName ??
-        relayNames[0] ??
-        selectedName;
-      let mappedPreview = previewValue(propValue);
-      if (nestedPropPath.startsWith(`${propName}.`) && propValue && typeof propValue === 'object') {
-        mappedPreview = previewValue(
-          getValueAtPath(propValue, nestedPropPath.slice(propName.length + 1)),
-        );
+  // Transform hop ONLY with evidence (Fiber prop edge rename / format).
+  // Do NOT invent `apiLeaf → propLeaf` from mismatched text walks — that lied
+  // about mappers (e.g. similarWords → hashtags) in host apps.
+  {
+    const parentSource = sources.find((source) => source.kind === 'parent');
+    if (parentSource?.viaComponentId) {
+      const pass = getPropPassInfo(
+        parentSource.viaComponentId,
+        selectedId,
+        propName,
+        snapshot,
+      );
+      if (pass.found && pass.transform?.includes('→')) {
+        hops.push({
+          kind: 'transform',
+          label: parentSource.viaComponentName ?? selectedName,
+          fieldPath: nestedPropPath ?? propName,
+          transform: pass.transform,
+          valuePreview: previewValue(leafPropValue ?? propValue),
+        });
       }
-      hops.push({
-        kind: 'transform',
-        label: originName,
-        fieldPath: nestedPropPath,
-        transform: `${apiLeaf} → ${propLeaf}`,
-        valuePreview: mappedPreview === 'undefined' ? undefined : mappedPreview,
-      });
     }
   }
 
   // Format transform: only when screen looks like a formatted version of the raw leaf
   // (not when a single date field was falsely paired with a full itinerary string)
+  // and NOT when UI is a multi-field compose ("인천 출발|3박5일" ≠ format of night=3)
   {
     let rawLeaf: unknown = propValue;
     if (nestedPropPath && propValue && typeof propValue === 'object') {
@@ -573,6 +845,11 @@ export const buildValueTrace = (input: {
         ? ''
         : String(rawLeaf).replace(/\s+/g, ' ').trim();
     const screen = domText.replace(/\s+/g, ' ').trim();
+    const isComposeUi =
+      mergedRelated.length > 1 ||
+      screen.includes('|') ||
+      /\d+\s*박\s*\d+\s*일/.test(screen) ||
+      (screen.includes('출발') && screen.length > rawStr.length + 4);
     const rawDate = rawStr.replace(/\D/g, '');
     const rawDateKey =
       rawDate.length === 8 ? rawDate : rawDate.length === 14 ? rawDate.slice(0, 8) : '';
@@ -582,6 +859,7 @@ export const buildValueTrace = (input: {
         return `${parts[0]}${parts[1]?.padStart(2, '0')}${parts[2]?.padStart(2, '0')}`;
       }) ?? [];
     const looksFormatted =
+      !isComposeUi &&
       !!rawStr &&
       !!screen &&
       rawStr !== screen &&
@@ -621,7 +899,7 @@ export const buildValueTrace = (input: {
       continue;
     }
     const parentName = parent.viaComponentName ?? parent.label;
-    if (isNoiseName(parentName) || parentName === selectedName) {
+    if (isRelayNoiseName(parentName) || parentName === selectedName) {
       continue;
     }
     const parentFiber = getFiberById(parentId);
@@ -670,7 +948,7 @@ export const buildValueTrace = (input: {
       break;
     }
     const parentName = tree.nameById.get(parentId) ?? parentId;
-    if (isNoiseName(parentName)) {
+    if (isRelayNoiseName(parentName)) {
       cursor = parentId;
       continue;
     }
@@ -680,10 +958,13 @@ export const buildValueTrace = (input: {
     }
     const pass = getPropPassInfo(parentId, cursor, propName, snapshot);
     const parentFiber = getFiberById(parentId);
+    const ambiguous = isAmbiguousRelayPropName(propName);
     const hasProp =
       pass.found ||
-      (parentFiber?.memoizedProps != null && propName in parentFiber.memoizedProps) ||
-      relayNames.includes(parentName);
+      (!ambiguous &&
+        parentFiber?.memoizedProps != null &&
+        propName in parentFiber.memoizedProps) ||
+      (!ambiguous && relayNames.includes(parentName));
     if (hasProp) {
       chainIds.push(parentId);
     }
@@ -696,7 +977,7 @@ export const buildValueTrace = (input: {
     if (hops.some((hop) => hop.kind === 'prop' && hop.componentId === parentId)) {
       continue;
     }
-    if (isNoiseName(parentName)) {
+    if (isRelayNoiseName(parentName)) {
       continue;
     }
     const parentFiber = getFiberById(parentId);
@@ -757,7 +1038,7 @@ export const buildValueTrace = (input: {
   return hops;
 };
 
-/** 백엔드 공유용 복붙 텍스트 (API / payload / response depth) */
+/** Backend share text — host-agnostic; never present estimated paths as proven. */
 export const buildBackendShareText = (
   hops: ValueTraceHop[],
   _screenText?: string,
@@ -766,6 +1047,7 @@ export const buildBackendShareText = (
   if (!apiHop) {
     return null;
   }
+  const contextHop = hops.find((hop) => hop.kind === 'context');
   const lines = [
     `API: ${apiHop.endpointName ?? apiHop.label}`,
     '',
@@ -791,7 +1073,22 @@ export const buildBackendShareText = (
     }
   } else {
     const rawPath = apiHop.fieldPath?.replace(/^response\./, '') ?? '';
-    lines.push(`Response path: ${rawPath || '(unknown)'}`);
+    if (!rawPath || rawPath.startsWith('(unresolved')) {
+      lines.push(
+        'Response path: (unresolved — open network tab and search for the screen text in the API response)',
+      );
+    } else if (apiHop.pathConfidence === 'estimated') {
+      lines.push(`Response path (estimated — verify): ${rawPath}`);
+    } else {
+      lines.push(`Response path: ${rawPath}`);
+    }
+  }
+
+  if (contextHop) {
+    lines.push('');
+    lines.push(
+      `Via Context: ${contextHop.label}${contextHop.fieldPath ? ` · ${contextHop.fieldPath}` : ''}`,
+    );
   }
 
   return lines.join('\n');

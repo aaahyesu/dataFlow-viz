@@ -1,6 +1,6 @@
 # dataflow-viz
 
-Hybrid **React data-flow visualizer**: walk the real Fiber mount tree, show prop/Context edges, and overlay API/cache sources via pluggable adapters.
+Hybrid **React data-flow visualizer** (host-agnostic library): walk the real Fiber mount tree, show prop/Context edges, and overlay API/cache sources via pluggable adapters. Not tied to a specific product domain.
 
 > Fiber inspection uses **unofficial React internals** (similar to React DevTools). Treat as a development-only tool.
 
@@ -11,7 +11,7 @@ Hybrid **React data-flow visualizer**: walk the real Fiber mount tree, show prop
 | `@dataflow-viz/core` | Graph model, `GraphStore`, extension protocol |
 | `@dataflow-viz/react` | Fiber snapshotter, `DataflowVizProvider`, Dev Overlay |
 | `@dataflow-viz/adapter-fetch` | Patches `window.fetch` → source nodes |
-| `@dataflow-viz/adapter-tanstack-query` | Mirrors TanStack Query cache → source nodes |
+| `@dataflow-viz/adapter-tanstack-query` | Mirrors TanStack Query → source nodes **and** registers QueryClient for API value-trace |
 
 ## Install
 
@@ -93,9 +93,23 @@ pnpm build
 pnpm typecheck
 ```
 
+## Architecture
+
+Full design (Korean) with **mermaid** package / pick / matching flowcharts:
+
+→ [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+
+Pick / matching issues and fix directions:
+
+→ [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)
+
+Keep those docs in sync when behavior changes (see `.cursor/rules/architecture-docs.mdc`).
+
 ## Sample dogfood
 
-See [docs/DOGFOOD.md](./docs/DOGFOOD.md).
+Local host wiring (`link:`, Turbo constraints): [docs/DOGFOOD.md](./docs/DOGFOOD.md).
+
+**Important:** hosts using TanStack Query must pass `tanstackAdapter({ queryClient })` so pick can walk response `data` (API-first). Without it, value-trace falls through to layout Context/GNB false positives.
 
 ## License
 

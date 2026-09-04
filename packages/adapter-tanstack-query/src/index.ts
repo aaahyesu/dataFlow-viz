@@ -1,4 +1,9 @@
-import type { AdapterApi, DataflowAdapter, SourceStatus } from '@dataflow-viz/core';
+import {
+  registerQueryClient,
+  type AdapterApi,
+  type DataflowAdapter,
+  type SourceStatus,
+} from '@dataflow-viz/core';
 import type { Query, QueryClient, QueryKey } from '@tanstack/query-core';
 
 export type TanstackAdapterOptions = {
@@ -115,6 +120,9 @@ export const tanstackAdapter = (options: TanstackAdapterOptions): DataflowAdapte
       syncAllQueries();
       syncMutations();
 
+      // Expose client for value-trace data walk (RTK-equivalent API cache)
+      const unregisterClient = registerQueryClient(queryClient);
+
       const unsubQuery = queryClient.getQueryCache().subscribe(() => {
         syncAllQueries();
       });
@@ -127,6 +135,7 @@ export const tanstackAdapter = (options: TanstackAdapterOptions): DataflowAdapte
       return () => {
         unsubQuery();
         unsubMutation();
+        unregisterClient();
         for (const sourceId of knownQueries) {
           api.removeSource(sourceId);
         }

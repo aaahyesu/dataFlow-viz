@@ -1,0 +1,31 @@
+---
+description: dataflow-viz 설계 문서(ARCHITECTURE/DOGFOOD/TROUBLESHOOTING)를 코드 변경과 함께 동기화한다
+globs: packages/**/*,docs/**/*
+alwaysApply: false
+---
+
+# Architecture docs sync
+
+`docs/ARCHITECTURE.md`, `docs/DOGFOOD.md`, `docs/TROUBLESHOOTING.md` 는 구현의 **설계·이슈 소스**다. 동작·파이프라인·연동·알려진 오탐이 바뀌면 **같은 작업에서** 문서를 갱신한다.
+
+## Must
+
+- pick / matching / provenance / share card / graph model / package boundary / host wiring / API cache(RTK∪TQ) 중 하나라도 바꾸면 `docs/ARCHITECTURE.md` 해당 절과 **mermaid** 를 함께 수정
+- 새 오탐·근본 원인·수정 방향이 생기면 `docs/TROUBLESHOOTING.md`에 이슈 섹션을 추가하거나 기존 항목을 갱신
+- 호스트 연동 방식(`link:` vs workspace, Provider, `transpilePackages`, DEV-only, tanstackAdapter 필수 여부)이 바뀌면 `docs/DOGFOOD.md` 갱신
+- README의 Architecture / Troubleshooting / dogfood 링크·한 줄 요약이 어긋나면 `README.md`도 맞춤
+- 다이어그램 라벨은 실제 패키지명·함수명과 일치시킬 것 (`@dataflow-viz/react`, `matchPropFromDomText`, `collectApiCacheEntries` 등)
+
+## Do not
+
+- “나중에 문서만” 남기고 코드 PR/커밋만 끝내지 말 것
+- mermaid를 이미지로 대체하지 말 것 (GitHub Markdown mermaid 유지)
+- 플랜 파일(`.cursor/plans/*`)을 설계 소스로 쓰지 말 것 — 소스는 `docs/ARCHITECTURE.md` / `docs/TROUBLESHOOTING.md`
+
+## 체크 질문 (작업 종료 전)
+
+1. 이번 변경으로 pick 시퀀스나 매칭 우선순위가 달라졌는가? → ARCHITECTURE §4 / §5 + flowchart
+2. 새 모듈 디렉터리가 생겼는가? → ARCHITECTURE §2 모듈 맵
+3. 그래프 노드/엣지 종류가 바뀌었는가? → ARCHITECTURE §3 + `packages/core` 타입과 대조
+4. dogfood 연동 절차가 바뀌었는가? → `DOGFOOD.md`
+5. 사용자가 다시 겪을 수 있는 오탐인가? → `TROUBLESHOOTING.md`

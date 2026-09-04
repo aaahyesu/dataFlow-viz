@@ -142,11 +142,20 @@ export const shouldIncludeFiber = (fiber: Fiber): boolean => {
   if (name.startsWith('Fiber(')) {
     return false;
   }
+  // Layout / GNB shells are never useful pick owners or graph foci
+  if (/^Gnb\w*|^withRedux\(|^MyApp$/i.test(name)) {
+    return false;
+  }
   // Skip our own overlay internals
   if (
     name.startsWith('DataflowViz') ||
     name.startsWith('DataflowOverlay') ||
-    name.includes('dataflow-viz')
+    name.startsWith('ValueInspect') ||
+    name.startsWith('ElementPicker') ||
+    name.startsWith('BackendShare') ||
+    name.startsWith('TraceHop') ||
+    name.includes('dataflow-viz') ||
+    name.toLowerCase().includes('dataflow')
   ) {
     return false;
   }

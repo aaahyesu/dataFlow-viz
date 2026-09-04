@@ -2,20 +2,18 @@ import type { ComponentNode, GraphSnapshot } from '@dataflow-viz/core';
 
 import { getFiberById, listRegisteredFibers } from '../fiber/fiber-registry';
 import type { Fiber } from '../fiber/types';
-import { isAppDataContextName, isFrameworkContextName } from '../flow/trace';
+import { isAppDataContextName, isAmbiguousRelayPropName, isFrameworkContextName } from '../flow/trace';
 import {
   collectRtkHookResults,
-  collectRtkQueries,
   endpointMatchesPropName,
   findEntryByEndpointName,
-  findReduxStore,
-  findReduxStoreFromFibers,
   formatRtkLabel,
   hookTypeToEndpointName,
   matchValueToHookResults,
   matchValueToRtkQueries,
   type RtkQueryEntry,
 } from './rtk';
+import { collectApiCacheEntries, formatApiCacheLabel } from './api-cache';
 import { buildValueTrace, type ValueTraceHop } from './value-trace';
 import { getValueAtPath, previewValue } from './value-preview';
 import { walkValueForTextScored } from './text-match';
@@ -158,7 +156,7 @@ const resolveFromFiberHooks = (
     const cacheHit = findEntryByEndpointName(rtkQueries, endpointGuess);
     hits.push({
       kind: 'rtk',
-      label: cacheHit ? formatRtkLabel(cacheHit) : endpointGuess,
+      label: cacheHit ? formatApiCacheLabel(cacheHit) : endpointGuess,
       detail: hookType,
       viaComponentId: componentId,
       viaComponentName: componentName,
@@ -172,7 +170,7 @@ const resolveFromFiberHooks = (
   if (cacheMatch) {
     hits.push({
       kind: 'rtk',
-      label: formatRtkLabel(cacheMatch.entry),
+      label: formatApiCacheLabel(cacheMatch.entry),
       detail: cacheMatch.pathInData
         ? `cache · data.${cacheMatch.pathInData}`
         : `cache · ${cacheMatch.entry.reducerPath}`,
@@ -430,15 +428,7 @@ export const resolvePropSources = (
     .slice(1)
     .map((id) => ({ id, fiber: getFiberForComponent(id), name: tree.nameById.get(id) ?? id }));
 
-  const store =
-    findReduxStoreFromFibers(listRegisteredFibers()) ??
-    findReduxStore(selectedFiber) ??
-    ancestorFibers.reduce(
-      (hit, ancestor) => hit ?? findReduxStore(ancestor.fiber),
-      null as ReturnType<typeof findReduxStore>,
-    );
-
-  const rtkQueries = store ? collectRtkQueries(store.getState()) : [];
+  const rtkQueries = collectApiCacheEntries(listRegisteredFibers());
 
   const propKeys = selectedFiber?.memoizedProps
     ? Object.keys(selectedFiber.memoizedProps).filter((key) => key !== 'children')
@@ -454,18 +444,24 @@ export const resolvePropSources = (
 
     for (const ancestor of ancestorFibers) {
       const ancestorNode = tree.byId.get(ancestor.id);
-      const directPass =
+      const hasPropEdge = snapshot.edges.some(
+        (edge) =>
+          edge.type === 'prop' &&
+          edge.from === ancestor.id &&
+          edge.to === selectedId &&
+          (edge.path === propName ||
+            edge.path.startsWith(`${propName}~`) ||
+            edge.path.endsWith(`→${propName}`) ||
+            edge.path.startsWith(`${propName}→`)),
+      );
+      const ancestorHasKey =
         (ancestor.fiber?.memoizedProps && propName in ancestor.fiber.memoizedProps) ||
-        (ancestorNode && propName in ancestorNode.propsSummary) ||
-        snapshot.edges.some(
-          (edge) =>
-            edge.type === 'prop' &&
-            edge.from === ancestor.id &&
-            edge.to === selectedId &&
-            (edge.path === propName ||
-              edge.path.startsWith(`${propName}~`) ||
-              edge.path.endsWith(`→${propName}`)),
-        );
+        (ancestorNode && propName in ancestorNode.propsSummary);
+      const directPass =
+        hasPropEdge ||
+        (ancestorHasKey &&
+          !isFrameworkContextName(ancestor.name) &&
+          !(isAmbiguousRelayPropName(propName) && !hasPropEdge));
 
       if (directPass) {
         relayNames.push(ancestor.name);
@@ -514,7 +510,7 @@ export const resolvePropSources = (
       if (cacheMatch) {
         sources.push({
           kind: 'rtk',
-          label: formatRtkLabel(cacheMatch.entry),
+          label: formatApiCacheLabel(cacheMatch.entry),
           detail: cacheMatch.pathInData ? `cache · data.${cacheMatch.pathInData}` : 'cache',
           viaComponentId: selectedId,
           viaComponentName: selected.name,
@@ -581,11 +577,9 @@ export const resolveDomMatch = (
   const ownerName = match.ownerName ?? tree.nameById.get(ownerId) ?? ownerId;
   const ownerFiber = getFiberForComponent(ownerId);
 
-  const store =
-    findReduxStoreFromFibers(listRegisteredFibers()) ?? findReduxStore(ownerFiber);
-  const rtkQueries = store ? collectRtkQueries(store.getState()) : [];
+  const rtkQueries = collectApiCacheEntries(listRegisteredFibers());
 
-  // RTK cache-only match (no prop/context owner)
+  // API cache match (RTK ∪ TanStack — no prop/context owner required)
   if (match.matchKind === 'rtk') {
     const endpoint = match.endpointName ?? match.contextName ?? '';
     const entry =
@@ -603,7 +597,7 @@ export const resolveDomMatch = (
     if (entry) {
       sources.push({
         kind: 'rtk',
-        label: formatRtkLabel(entry),
+        label: formatApiCacheLabel(entry),
         detail: dataPath ? `cache · data.${dataPath}` : `cache · ${entry.reducerPath}`,
         viaComponentId: ownerId,
         viaComponentName: ownerName,
@@ -722,25 +716,45 @@ export const resolveDomMatch = (
     rtkQueries,
   );
 
-  // Array/joined UI text: ref walk often fails — search by DOM text
+  // Prefer strong text matches only (avoid huge dictionary false positives)
   if (!cacheMatch && domText.trim().length >= 2) {
+    let bestText: {
+      entry: (typeof rtkQueries)[number];
+      pathInData: string;
+      confidence: 'nested';
+      score: number;
+    } | null = null;
     for (const entry of rtkQueries) {
       const textPath = walkValueForTextScored(entry.data, domText, '', 0, 8);
-      if (textPath && textPath.score >= 200) {
-        cacheMatch = {
+      if (
+        !textPath ||
+        textPath.score < 300 ||
+        (textPath.quality === 'token-overlap' && textPath.score < 900)
+      ) {
+        continue;
+      }
+      if (!bestText || textPath.score > bestText.score) {
+        bestText = {
           entry,
           pathInData: textPath.path,
           confidence: 'nested',
+          score: textPath.score,
         };
-        break;
       }
+    }
+    if (bestText) {
+      cacheMatch = {
+        entry: bestText.entry,
+        pathInData: bestText.pathInData,
+        confidence: bestText.confidence,
+      };
     }
   }
 
   if (cacheMatch) {
     sources.push({
       kind: 'rtk',
-      label: formatRtkLabel(cacheMatch.entry),
+      label: formatApiCacheLabel(cacheMatch.entry),
       detail: cacheMatch.pathInData
         ? `cache · data.${cacheMatch.pathInData}`
         : `cache · ${cacheMatch.entry.reducerPath}`,
@@ -832,8 +846,11 @@ export const syncRtkSourcesToStore = (
     graphStore.upsertSource({
       id,
       kind: 'query',
-      label: formatRtkLabel(entry),
-      status: entry.status === 'fulfilled' ? 'success' : entry.status,
+      label: formatApiCacheLabel(entry),
+      status:
+        entry.status === 'fulfilled' || entry.status === 'success'
+          ? 'success'
+          : entry.status,
       meta: {
         reducerPath: entry.reducerPath,
         endpointName: entry.endpointName,
