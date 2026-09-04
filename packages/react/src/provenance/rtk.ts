@@ -1,4 +1,7 @@
 import { ContextProvider, type Fiber } from '../fiber/types';
+import { isDictionaryLikeApiData } from './api-quality';
+import { valuesReferentiallyMatch } from './state-relay';
+import { getValueAtPath } from './value-preview';
 
 export type RtkQueryEntry = {
   reducerPath: string;
@@ -383,6 +386,17 @@ export const matchValueToRtkQueries = (
   }
 
   if (best) {
+    if (isDictionaryLikeApiData(best.entry.data)) {
+      if (best.confidence !== 'exact') {
+        return null;
+      }
+      const atPath = best.pathInData
+        ? getValueAtPath(best.entry.data, best.pathInData)
+        : best.entry.data;
+      if (!valuesReferentiallyMatch(atPath, value)) {
+        return null;
+      }
+    }
     return best;
   }
 

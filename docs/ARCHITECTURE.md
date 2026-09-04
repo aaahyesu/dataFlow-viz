@@ -68,7 +68,7 @@ flowchart TB
 | --- | --- | --- |
 | fiber | `packages/react/src/fiber/` | Fiber walk/snapshot, DOM→fiber, id registry |
 | inspect | `packages/react/src/inspect/` | DOM 텍스트 추출·매칭, ValueInspectPanel |
-| provenance | `packages/react/src/provenance/` | prop/context/**API cache (RTK∪TQ)** resolve, valueTrace, text scoring |
+| provenance | `packages/react/src/provenance/` | prop/context/**API cache (RTK∪TQ query∪mutation)** resolve, `api-quality`, `state-relay`, valueTrace |
 | overlay | `packages/react/src/overlay/` | ElementPicker, DataflowOverlay |
 | provider | `packages/react/src/provider/` | GraphStore + adapters + bridge + overlay |
 | flow | `packages/react/src/flow/` | inbound/outbound prop lineage UI |
@@ -143,7 +143,7 @@ sequenceDiagram
    같은 파일
 4. **resolveDomMatch** — 매칭 결과를 API·Context 소스로 연결  
    [`provenance/resolve.ts`](../packages/react/src/provenance/resolve.ts)
-5. **buildValueTrace** — hop 카드용 추적열 (api → context → transform → prop → render)  
+5. **buildValueTrace** — hop 카드용 추적열 (api → state → context → transform → prop → render)  
    [`provenance/value-trace.ts`](../packages/react/src/provenance/value-trace.ts)
 6. **ValueInspectPanel** — 출처 UI + 백엔드 공유 카드  
    [`inspect/ValueInspectPanel.tsx`](../packages/react/src/inspect/ValueInspectPanel.tsx)
@@ -154,22 +154,24 @@ sequenceDiagram
 
 구현: [`provenance/text-match.ts`](../packages/react/src/provenance/text-match.ts), [`inspect/dom-value.ts`](../packages/react/src/inspect/dom-value.ts), [`provenance/api-cache.ts`](../packages/react/src/provenance/api-cache.ts)
 
-### API cache = RTK ∪ TanStack (동등)
+### API cache = RTK ∪ TanStack query ∪ TanStack mutation (동등)
 
 ```mermaid
 flowchart LR
   Adapter["tanstackAdapter.start"] -->|"registerQueryClient"| Registry["core query-client-registry"]
   Fibers["Fiber walk"] -->|"findQueryClient"| Registry
   Registry --> CollectTQ["collectTanstackQueries"]
+  Registry --> CollectMut["collectTanstackMutations"]
   Redux["Redux store"] --> CollectRtk["collectRtkQueries"]
   CollectTQ --> Unified["collectApiCacheEntries"]
+  CollectMut --> Unified
   CollectRtk --> Unified
   Unified -->|"data walk"| Match["matchPropFromDomText"]
 ```
 
 - `adapter-tanstack-query`는 그래프 `source` 노드 **와** QueryClient를 registry에 등록한다.
-- react provenance는 registry(+ fiber discovery)에서 `state.data`를 RTK와 동일하게 walk한다.
-- entry shape는 공유 (`RtkQueryEntry`: `endpointName`, `originalArgs`, `data`, `reducerPath: 'tanstack' | …`).
+- react provenance는 registry(+ fiber discovery)에서 **query `state.data`** 와 **mutation `state.data`(success)** 를 RTK와 동일하게 walk한다.
+- entry shape는 공유 (`RtkQueryEntry`: `endpointName`, `originalArgs`, `data`, `reducerPath: 'tanstack' | 'tanstack-mutation' | …`).
 
 ### 탐색 우선순위
 
@@ -216,7 +218,9 @@ flowchart LR
 | site-config reject | `serverRenderedNav` / `siteNo` / `gnbCategory*` 등은 rich product 텍스트에 매칭 금지 |
 | pick owner | **가까운 렌더 컴포넌트**. `ContextProvider` / `*Provider` / `SiteHeader*` / `MyApp` / `Fiber(n)` 은 owner 제외 |
 | no Fiber/DOM walk | `Element` / `__reactFiber` / `pendingProps` 등 런타임 그래프는 출처 path로 쓰지 않음 |
-| huge-array penalty | vocabulary성 거대 배열의 token-overlap으로 API path 승격 금지 |
+| huge-array penalty | vocabulary성 거대 배열의 token-overlap으로 API path 승격 금지 (`isDictionaryLikeApiData` + `filterApiCacheDomHit`) |
+| mutation cache | `useMutation` 결과도 query cache와 동등하게 `collectApiCacheEntries`에 포함 (성공 `state.data`) |
+| state relay | prop 값이 조상 `useState` / context bag에 **reference·id**로 있으면 `state` hop (`collectBagRelayHits`) |
 | path confidence | `exact` vs `estimated`. 공유 카드는 estimated 명시 |
 | Context → API | leaf exact로 API cache를 찾으면 공유 카드에 API 표시 |
 
@@ -242,7 +246,7 @@ Via Context: <ContextName> · context.<path>   # Context에서 읽힌 경우
 - `pathConfidence: estimated` 이면 `Response path (estimated — verify):`
 - leaf 이름만 다르다고 mapper hop을 만들지 않음
 - Context-only pick이어도 leaf exact로 API cache를 찾으면 **공유 카드(상단)에 API**를 채움
-- UI hop 순서: **API → Context/store → props → 화면**
+- UI hop 순서: **API → state (hook) → Context/store → props → 화면**
 
 ## 7. 호스트 연동 요약
 
@@ -305,6 +309,37 @@ ProductCard
 ```
 
 **나오면 안 되는 것:** `SiteHeaderProvider`, `serverRenderedNav`, `siteNo`, `withRedux(MyApp)`.
+
+### MO 검색 카드 — mutation + hook state (검증 예시)
+
+```mermaid
+flowchart TD
+  api["POST /api/catalog/items"]
+  mut["TanStack mutation cache state.data"]
+  state["useState items"]
+  card["ProductCard props.detail"]
+  ui["getCardDisplayData → 출발|박일 등"]
+
+  api --> mut --> state --> card --> ui
+```
+
+**기대 pick 결과**
+
+```text
+클릭 · ProductCard
+
+API 응답 (1순위)
+<mutationKey> · tanstack mutation
+payload: { …variables… }
+response: result[N].{…}
+
+상태 (2순위)
+ListPage · state[N].items[…]
+
+props · detail
+```
+
+**나오면 안 되는 것:** `getDepartureDictionary` 등 전역 departure dictionary RTK.
 
 합쳐진 card div → multi-field / 단일 leaf(`h3`) 클릭 → 해당 leaf만.
 

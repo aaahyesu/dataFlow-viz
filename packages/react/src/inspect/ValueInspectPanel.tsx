@@ -33,6 +33,7 @@ const hopTone = (kind: ValueTraceHop['kind']): CSSProperties => {
   const map = {
     api: { border: '#4a4030', bg: '#221c14' },
     context: { border: '#403055', bg: '#1e1828' },
+    state: { border: '#3d4a55', bg: '#1a2228' },
     transform: { border: '#4a3d55', bg: '#1f1828' },
     prop: { border: '#3d4555', bg: '#1a1f28' },
     render: { border: '#3d5240', bg: '#1a2420' },
@@ -52,6 +53,9 @@ const hopKindLabel = (kind: ValueTraceHop['kind']): string => {
   }
   if (kind === 'context') {
     return 'Context / store';
+  }
+  if (kind === 'state') {
+    return '상태 (useState / hook)';
   }
   if (kind === 'transform') {
     return 'mapper · 변환';
@@ -98,6 +102,11 @@ const TraceHopCard = ({
         }}
       >
         {hop.valuePreview}
+        {(hop.valuePreview.includes('…') || hop.valuePreview.includes(', …')) && (
+          <div style={{ fontSize: 10, opacity: 0.45, marginTop: 4 }}>
+            요약 미리보기 — 전체 객체는 API/Context path를 참고하세요
+          </div>
+        )}
       </div>
     )}
     {hop.relatedFields && hop.relatedFields.length > 1 && (
@@ -303,11 +312,10 @@ export const ValueInspectPanel = ({
   const valueTrace = resolvedProp?.valueTrace ?? [];
   const orderedTrace = useMemo(() => {
     const api = valueTrace.filter((hop) => hop.kind === 'api');
-    const state = valueTrace.filter(
-      (hop) => hop.kind === 'context' || hop.kind === 'transform',
-    );
+    const state = valueTrace.filter((hop) => hop.kind === 'state');
+    const ctx = valueTrace.filter((hop) => hop.kind === 'context' || hop.kind === 'transform');
     const flow = valueTrace.filter((hop) => hop.kind === 'prop' || hop.kind === 'render');
-    return [...api, ...state, ...flow];
+    return [...api, ...state, ...ctx, ...flow];
   }, [valueTrace]);
   const fiberReady = !!liveProps || !!propsOverride || !!propMatch?.ownerFiberId;
 

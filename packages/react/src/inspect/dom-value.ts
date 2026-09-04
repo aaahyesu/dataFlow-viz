@@ -4,7 +4,8 @@ import { isAppDataContextName, isFrameworkContextName } from '../flow/trace';
 import type { Fiber } from '../fiber/types';
 import { ContextProvider } from '../fiber/types';
 import { getFiberId } from '../fiber/snapshot';
-import { collectApiCacheEntries } from '../provenance/api-cache';
+import { collectApiCacheEntries, filterApiCacheDomHit } from '../provenance/api-cache';
+import { rankApiCacheEntry } from '../provenance/api-quality';
 import {
   isOpaqueRuntimeKey,
   isOpaqueRuntimeValue,
@@ -446,11 +447,15 @@ const matchInApiCaches = (
     if (isSiteConfigFieldPath(hit.path) && !isStrongMatchQuality(hit.quality)) {
       continue;
     }
+    if (!filterApiCacheDomHit(entry, needle, hit.score, hit.quality, hit.relatedPaths)) {
+      continue;
+    }
     const rootKey = hit.path.split('.')[0]?.split('[')[0] ?? 'data';
+    const rankedScore = rankApiCacheEntry(entry, hit.score, hit.quality) + 40;
     const candidate: DomPropMatch = {
       propName: rootKey,
       nestedPath: hit.path || undefined,
-      score: hit.score + 40,
+      score: rankedScore,
       matchKind: 'rtk',
       endpointName: entry.endpointName,
       contextName: entry.endpointName,

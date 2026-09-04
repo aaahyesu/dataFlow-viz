@@ -6,7 +6,8 @@ import {
   findReduxStoreFromFibers,
   type RtkQueryEntry,
 } from './rtk';
-import { collectAllTanstackQueries } from './tanstack';
+import { collectAllTanstackCaches } from './tanstack';
+import { isWeakDictionaryDomMatch } from './api-quality';
 
 /**
  * Unified API cache entries: RTK Query slices ∪ TanStack QueryClient cache.
@@ -28,7 +29,7 @@ export const collectApiCacheEntries = (fibers?: Fiber[]): RtkQueryEntry[] => {
     pushAll(collectRtkQueries(store.getState()));
   }
 
-  pushAll(collectAllTanstackQueries(list));
+  pushAll(collectAllTanstackCaches(list));
 
   return Array.from(byKey.values());
 };
@@ -38,6 +39,20 @@ export const formatApiCacheLabel = (entry: RtkQueryEntry): string => {
     entry.status && entry.status !== 'fulfilled' && entry.status !== 'success'
       ? ` · ${entry.status}`
       : '';
-  const source = entry.reducerPath === 'tanstack' ? ' · tanstack' : '';
+  const source =
+    entry.reducerPath === 'tanstack-mutation'
+      ? ' · tanstack mutation'
+      : entry.reducerPath === 'tanstack'
+        ? ' · tanstack'
+        : '';
   return `${entry.endpointName}${status}${source}`;
 };
+
+/** Filter weak dictionary cache matches before presenting as API source. */
+export const filterApiCacheDomHit = (
+  entry: RtkQueryEntry,
+  needle: string,
+  score: number,
+  quality?: string,
+  relatedFields?: Array<{ path: string; score: number; role?: string; value?: string | number }>,
+): boolean => !isWeakDictionaryDomMatch(entry, needle, score, quality, relatedFields);

@@ -13,7 +13,9 @@ import {
   matchValueToRtkQueries,
   type RtkQueryEntry,
 } from './rtk';
-import { collectApiCacheEntries, formatApiCacheLabel } from './api-cache';
+import { collectApiCacheEntries, formatApiCacheLabel, filterApiCacheDomHit } from './api-cache';
+import { rankApiCacheEntry } from './api-quality';
+import { collectBagRelayHits, findValueReferencePath } from './state-relay';
 import { buildValueTrace, type ValueTraceHop } from './value-trace';
 import { getValueAtPath, previewValue } from './value-preview';
 import { walkValueForTextScored } from './text-match';
@@ -34,7 +36,7 @@ export type DomMatchInput = {
   }>;
 };
 
-export type DataSourceKind = 'rtk' | 'context' | 'parent' | 'local-hook' | 'unknown';
+export type DataSourceKind = 'rtk' | 'context' | 'state' | 'parent' | 'local-hook' | 'unknown';
 
 export type PropDataSource = {
   kind: DataSourceKind;
@@ -86,8 +88,8 @@ const getFiberForComponent = (componentId: string, fallback?: Fiber | null): Fib
 
 const readContextValues = (
   fiber: Fiber,
-): Array<{ name: string; contextId: string; keys: string[] }> => {
-  const hits: Array<{ name: string; contextId: string; keys: string[] }> = [];
+): Array<{ name: string; contextId: string; keys: string[]; value: unknown }> => {
+  const hits: Array<{ name: string; contextId: string; keys: string[]; value: unknown }> = [];
   if (!fiber.dependencies?.firstContext) {
     return hits;
   }
@@ -106,13 +108,11 @@ const readContextValues = (
         keys = [];
       }
     }
-    hits.push({ name, contextId: name, keys });
+    hits.push({ name, contextId: name, keys, value });
     cursor = cursor.next as typeof cursor;
   }
   return hits;
 };
-
-const hookTypeToEndpointGuess = hookTypeToEndpointName;
 
 const resolveFromFiberHooks = (
   fiber: Fiber,
@@ -146,7 +146,7 @@ const resolveFromFiberHooks = (
 
   const hookTypes = fiber._debugHookTypes ?? [];
   for (const hookType of hookTypes) {
-    const endpointGuess = hookTypeToEndpointGuess(hookType);
+    const endpointGuess = hookTypeToEndpointName(hookType);
     if (!endpointGuess) {
       continue;
     }
@@ -236,19 +236,30 @@ const resolveContextSources = (
       ctx.keys.includes(propName) ||
       (propName === 'data' && ctx.keys.includes('data')) ||
       (propName.startsWith('package') && ctx.keys.some((key) => key.includes('package')));
+    const valueRefPath =
+      value != null && typeof value === 'object'
+        ? findValueReferencePath(ctx.value, value, '', 0, 7)
+        : null;
 
-    if (!keyMatches && !isAppDataContextName(ctx.name)) {
+    if (!keyMatches && !isAppDataContextName(ctx.name) && !valueRefPath) {
       continue;
     }
 
     const provider = findContextProviderFiber(ctx.name, snapshot, tree);
+    const detail = valueRefPath
+      ? `context.${valueRefPath}`
+      : keyMatches
+        ? `context.${propName}`
+        : 'context read';
     hits.push({
       kind: 'context',
       label: ctx.name,
-      detail: keyMatches ? `context.${propName}` : 'context read',
+      detail,
       viaComponentId: selectedId,
       viaComponentName: selectedName,
-      confidence: keyMatches ? 'exact' : 'heuristic',
+      confidence: valueRefPath ? 'nested' : keyMatches ? 'exact' : 'heuristic',
+      dataPath: valueRefPath ?? undefined,
+      valuePreview: valueRefPath ? previewValue(getValueAtPath(ctx.value, valueRefPath)) : undefined,
     });
 
     if (provider?.fiber) {
@@ -333,6 +344,13 @@ const compactSourcesForDisplay = (sources: PropDataSource[]): PropDataSource[] =
     if (source.kind === 'context') {
       if (!contexts.some((item) => item.label === source.label)) {
         contexts.push(source);
+      }
+      continue;
+    }
+    if (source.kind === 'state') {
+      const key = `${source.viaComponentId ?? source.label}:${source.detail ?? source.dataPath ?? ''}`;
+      if (!others.some((item) => item.kind === 'state' && `${item.viaComponentId}:${item.detail}` === key)) {
+        others.push(source);
       }
       continue;
     }
@@ -505,6 +523,19 @@ export const resolvePropSources = (
           rtkQueries,
         ),
       );
+      const bagHits = collectBagRelayHits(value, ancestorFibers, selectedFiber);
+      for (const hit of bagHits) {
+        sources.push({
+          kind: hit.kind === 'state' ? 'state' : 'context',
+          label: hit.kind === 'state' ? `${hit.viaComponentName} · hook state` : hit.label,
+          detail: hit.path,
+          viaComponentId: hit.viaComponentId,
+          viaComponentName: hit.viaComponentName,
+          confidence: hit.confidence,
+          dataPath: hit.path,
+          valuePreview: previewValue(value),
+        });
+      }
     } else if (rtkQueries.length > 0) {
       const cacheMatch = matchValueToRtkQueries(value, propName, rtkQueries);
       if (cacheMatch) {
@@ -733,12 +764,16 @@ export const resolveDomMatch = (
       ) {
         continue;
       }
-      if (!bestText || textPath.score > bestText.score) {
+      if (!filterApiCacheDomHit(entry, domText, textPath.score, textPath.quality, textPath.relatedPaths)) {
+        continue;
+      }
+      const ranked = rankApiCacheEntry(entry, textPath.score, textPath.quality);
+      if (!bestText || ranked > bestText.score) {
         bestText = {
           entry,
           pathInData: textPath.path,
           confidence: 'nested',
-          score: textPath.score,
+          score: ranked,
         };
       }
     }
