@@ -43,3 +43,13 @@ export {
   listRegisteredQueryClients,
   registerQueryClient,
 } from './query-client-registry';
+
+export {
+  clearHttpCallRegistry,
+  findHttpCallForMutation,
+  formatHttpCallEndpoint,
+  listRecentHttpCalls,
+  mutationBodyCandidates,
+  registerHttpCall,
+} from './http-call-registry';
+export type { RecentHttpCall } from './http-call-registry';

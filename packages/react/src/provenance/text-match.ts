@@ -97,7 +97,8 @@ export const extractUiSegments = (text: string): string[] => {
 
 /**
  * True when a leaf string contributes to composed UI text.
- * Short values (e.g. city "인천") are kept if they head a `|` / list segment.
+ * Short values (e.g. city "인천", airline "CarrierX") count when they appear
+ * inside a `|` / list segment — not only when they head the segment.
  */
 export const stringContributesToNeedle = (value: string, needle: string): boolean => {
   const asString = normalizeText(value);
@@ -109,13 +110,19 @@ export const stringContributesToNeedle = (value: string, needle: string): boolea
   const segments = extractUiSegments(needleNorm);
   if (segments.length >= 2) {
     for (const segment of segments) {
-      if (segment === asString || segment.startsWith(`${asString} `) || segment.startsWith(asString)) {
+      if (
+        segment === asString ||
+        segment.startsWith(`${asString} `) ||
+        segment.startsWith(asString)
+      ) {
         return true;
       }
-      if (asString.length >= 4 && segment.includes(asString)) {
+      // "CarrierX인천 출발" contains "인천" / "CarrierX" (length ≥ 2)
+      if (asString.length >= 2 && segment.includes(asString)) {
         return true;
       }
     }
+    return false;
   }
 
   // Non-segmented: skip tiny fragments that barely cover a huge needle
@@ -681,7 +688,8 @@ export const matchMultiFieldInRecord = (
   needle: string,
   path: string,
 ): ScoredPath | null => {
-  const related = dedupeRelatedByValue(collectSiblingFieldHits(record, needle, path));
+  const collected = dedupeRelatedByValue(collectSiblingFieldHits(record, needle, path));
+  const related = prioritizeRelatedForCompose(collected, needle, 8);
   if (related.length < 2) {
     return null;
   }
@@ -703,8 +711,7 @@ export const matchMultiFieldInRecord = (
     }
   }
 
-  related.sort((a, b) => b.score - a.score);
-  const trimmed = related.slice(0, 8);
+  const trimmed = related;
 
   // Reject site-config compositions (GNB ids / category names) against long UI text
   if (
@@ -728,7 +735,7 @@ export const matchMultiFieldInRecord = (
           segment === raw ||
           segment.startsWith(`${raw} `) ||
           segment.startsWith(raw) ||
-          (raw.length >= 4 && segment.includes(raw)) ||
+          (raw.length >= 2 && segment.includes(raw)) ||
           (typeof hit.value === 'number' && numberAppearsAsToken(segment, hit.value))
         );
       });
@@ -761,6 +768,167 @@ export const dedupeRelatedByValue = (hits: RelatedFieldHit[]): RelatedFieldHit[]
     }
   }
   return Array.from(byValue.values());
+};
+
+/**
+ * Prefer related fields under the same parent as the longest string leaf.
+ * Stops productDate[4].startTime from joining a compose owned by productDate[0].title.
+ */
+export const preferDominantParentCluster = (
+  related: RelatedFieldHit[],
+): RelatedFieldHit[] => {
+  if (related.length < 3) {
+    return related;
+  }
+  const stringHits = related.filter((hit) => typeof hit.value === 'string');
+  if (stringHits.length === 0) {
+    return related;
+  }
+  stringHits.sort((a, b) => String(b.value).length - String(a.value).length);
+  const anchor = stringHits[0]!;
+  if (String(anchor.value).length < 12) {
+    return related;
+  }
+  // Drop only the final `.leaf` (keep array indices: …productDate[0])
+  const parentPrefix = anchor.path.replace(/\.[^.[\]]+$/, '');
+  if (!parentPrefix || parentPrefix === anchor.path) {
+    return related;
+  }
+  const clustered = related.filter(
+    (hit) =>
+      hit.path === parentPrefix ||
+      hit.path.startsWith(`${parentPrefix}.`) ||
+      hit.path.startsWith(`${parentPrefix}[`),
+  );
+  return clustered.length >= 2 ? clustered : related;
+};
+
+/**
+ * For rich compose UI, keep strong strings first; only fill remaining slots
+ * with small numbers that aren't pure seat/index noise when strings already cover well.
+ */
+export const prioritizeRelatedForCompose = (
+  related: RelatedFieldHit[],
+  needle: string,
+  maxCount = 8,
+): RelatedFieldHit[] => {
+  const clustered = preferDominantParentCluster(related);
+  const pruned = pruneRedundantNumericRelated(clustered, needle);
+  const strings = pruned
+    .filter((hit) => typeof hit.value === 'string')
+    .sort((a, b) => b.score - a.score || String(b.value).length - String(a.value).length);
+  const numbers = pruned
+    .filter((hit) => typeof hit.value === 'number')
+    .sort((a, b) => b.score - a.score);
+
+  const rich = isRichCompositeText(needle) || needle.length >= 48;
+  const out: RelatedFieldHit[] = [];
+  const seen = new Set<string>();
+  const push = (hit: RelatedFieldHit) => {
+    const key = `${hit.path}:${String(hit.value)}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    out.push(hit);
+  };
+
+  for (const hit of strings) {
+    if (out.length >= maxCount) {
+      break;
+    }
+    push(hit);
+  }
+
+  for (const hit of numbers) {
+    if (out.length >= maxCount) {
+      break;
+    }
+    const num = hit.value as number;
+    if (rich && num === 0) {
+      continue;
+    }
+    // Seat/state counters often collide with digits in long card text
+    if (
+      rich &&
+      /(?:^|\.|\[)(minSeat|restSeat|seat|state|stateSort|shoppingCount)(?:\.|$|\[)/i.test(
+        hit.path,
+      )
+    ) {
+      continue;
+    }
+    push(hit);
+  }
+
+  return out.length > 0 ? out : pruned.slice(0, maxCount);
+};
+
+/**
+ * When one string leaf already equals (or nearly equals) the full UI text,
+ * drop small numeric siblings that only appear inside that string.
+ * Stops title "…3박5일…" from claiming unrelated night=3 / days=5 fields.
+ */
+export const pruneRedundantNumericRelated = (
+  related: RelatedFieldHit[],
+  needle: string,
+): RelatedFieldHit[] => {
+  const needleNorm = normalizeText(needle);
+  if (!needleNorm || related.length < 2) {
+    return related;
+  }
+
+  const coveringStrings = related.filter((hit) => {
+    if (typeof hit.value !== 'string') {
+      return false;
+    }
+    const value = normalizeText(hit.value);
+    if (value.length < 8) {
+      return false;
+    }
+    if (value === needleNorm) {
+      return true;
+    }
+    // string leaf covers almost the entire needle
+    return needleNorm.includes(value) && value.length * 1.2 >= needleNorm.length;
+  });
+
+  if (coveringStrings.length === 0) {
+    return related;
+  }
+
+  return related.filter((hit) => {
+    if (typeof hit.value === 'number') {
+      const num = hit.value;
+      // Large numbers (prices, ids) may still be independent
+      if (num < 0 || num > 366) {
+        return true;
+      }
+      const insideCover = coveringStrings.some((cover) =>
+        numberAppearsAsToken(String(cover.value), num),
+      );
+      return !insideCover;
+    }
+    if (typeof hit.value === 'string') {
+      const value = normalizeText(hit.value);
+      const isCoverItself = coveringStrings.some(
+        (cover) => normalizeText(String(cover.value)) === value,
+      );
+      if (isCoverItself) {
+        return true;
+      }
+      // Substring of an exact full-needle leaf (badge text inside title, etc.)
+      const nestedInExact = coveringStrings.some((cover) => {
+        const coverText = normalizeText(String(cover.value));
+        return (
+          coverText === needleNorm &&
+          coverText.includes(value) &&
+          value.length < coverText.length
+        );
+      });
+      return !nestedInExact;
+    }
+    return true;
+  });
 };
 
 const KEY_BOOST =
@@ -896,11 +1064,11 @@ export const isOpaqueRuntimeValue = (value: unknown): boolean => {
   return false;
 };
 
-/** Keys that are React/DOM plumbing, never app API fields */
+/** Keys that are React/DOM/Next plumbing, never app API fields */
 export const isOpaqueRuntimeKey = (key: string): boolean =>
   key.startsWith('__react') ||
   key.startsWith('__REACT') ||
-  /^(alternate|return|pendingProps|memoizedProps|memoizedState|stateNode|child|sibling|_debugOwner|_debugSource|_debugHookTypes|dependencies|updateQueue|lanes|childLanes|flags|subtreeFlags|deletions|elementType|type|ref|refCleanup)$/i.test(
+  /^(alternate|return|pendingProps|memoizedProps|memoizedState|stateNode|child|sibling|_debugOwner|_debugSource|_debugHookTypes|dependencies|updateQueue|lanes|childLanes|flags|subtreeFlags|deletions|elementType|type|ref|refCleanup|deps|queue|baseQueue|baseState|create|destroy)$/i.test(
     key,
   );
 
@@ -979,21 +1147,34 @@ export const walkValueForTextScored = (
         const scored: ScoredPath = {
           path: hit.path,
           score: hit.score + keyBoost,
-          relatedPaths: hit.relatedPaths,
+          relatedPaths: hit.relatedPaths
+            ? pruneRedundantNumericRelated(hit.relatedPaths, needle)
+            : undefined,
           quality: hit.quality,
         };
         if (!best) {
           best = scored;
         } else {
-          const bestRelated = best.relatedPaths?.length ?? 0;
-          const hitRelated = scored.relatedPaths?.length ?? 0;
-          // Keep richer parent compose (regions + night + days) over nested dates-only
-          if (hitRelated < bestRelated) {
+          const bestIsExactLeaf =
+            (best.quality === 'exact' || best.quality === 'literal') && best.score >= 1000;
+          const scoredIsExactLeaf =
+            (scored.quality === 'exact' || scored.quality === 'literal') &&
+            scored.score >= 1000;
+          // Exact full-string leaf beats multi-field sibling compose
+          if (bestIsExactLeaf && scored.quality === 'multi-field') {
             // keep best
-          } else if (hitRelated > bestRelated + 1) {
+          } else if (scoredIsExactLeaf && best.quality === 'multi-field') {
             best = scored;
-          } else if (scored.score > best.score) {
-            best = scored;
+          } else {
+            const bestRelated = best.relatedPaths?.length ?? 0;
+            const hitRelated = scored.relatedPaths?.length ?? 0;
+            if (hitRelated < bestRelated) {
+              // keep best
+            } else if (hitRelated > bestRelated + 1) {
+              best = scored;
+            } else if (scored.score > best.score) {
+              best = scored;
+            }
           }
         }
       }

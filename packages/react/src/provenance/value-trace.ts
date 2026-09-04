@@ -14,6 +14,8 @@ import {
   isStrongMatchQuality,
   isOpaqueRuntimeKey,
   isOpaqueRuntimeValue,
+  prioritizeRelatedForCompose,
+  pruneRedundantNumericRelated,
   walkValueForTextScored,
   type MatchQuality,
 } from './text-match';
@@ -618,8 +620,25 @@ export const buildValueTrace = (input: {
     }
   }
 
-  const mergedRelated = dedupeRelatedMatchFields(
-    relatedFields?.length ? relatedFields : relatedFromRtk ?? [],
+  const mergedRelated = prioritizeRelatedForCompose(
+    dedupeRelatedMatchFields(
+      pruneRedundantNumericRelated(
+        (relatedFields?.length ? relatedFields : relatedFromRtk ?? []).map((field) => ({
+          path: field.path,
+          score: field.score ?? 0,
+          role: field.role,
+          value: field.value,
+        })),
+        domText,
+      ),
+    ).map((field) => ({
+      path: field.path,
+      score: field.score ?? 0,
+      role: field.role,
+      value: field.value,
+    })),
+    domText,
+    8,
   );
 
   const relatedApiFields: RelatedApiField[] = [];
@@ -1053,16 +1072,140 @@ export const buildValueTrace = (input: {
   return hops;
 };
 
+/** Shorten absolute/module paths for display (last 2 segments). */
+export const shortFile = (fileName?: string): string => {
+  if (!fileName) {
+    return '';
+  }
+  const parts = fileName.replace(/\\/g, '/').split('/');
+  return parts.slice(-2).join('/');
+};
+
+export type DebugSourceLocation = {
+  fileName: string;
+  lineNumber: number;
+  columnNumber?: number;
+};
+
+/** Copy/display path: `packages/.../File.tsx:54:7` (repo-searchable, no bundler prefix). */
+export const formatDevtoolsSource = (source: DebugSourceLocation): string => {
+  const col =
+    source.columnNumber != null && source.columnNumber >= 0 ? `:${source.columnNumber}` : '';
+  return `${source.fileName}:${source.lineNumber}${col}`;
+};
+
+/** Display label — short path + line (panel); copy uses formatDevtoolsSource. */
+export const formatSourceFileLabel = (
+  fileName?: string,
+  lineNumber?: number,
+  columnNumber?: number,
+): string | undefined => {
+  if (!fileName) {
+    return undefined;
+  }
+  if (lineNumber != null && lineNumber > 0) {
+    const col = columnNumber != null && columnNumber >= 0 ? `:${columnNumber}` : '';
+    return `${shortFile(fileName)}:${lineNumber}${col}`;
+  }
+  return shortFile(fileName) || undefined;
+};
+
+/**
+ * Walk fiber → return for first `_debugSource` (React ≤18).
+ * @deprecated Prefer `resolveFiberSourceLocation` (React 19 uses `_debugStack`).
+ */
+export const resolveDebugSource = (
+  fiber: { _debugSource?: DebugSourceLocation | null; return?: unknown } | null,
+  maxDepth = 24,
+): DebugSourceLocation | null => {
+  let current = fiber;
+  let guard = 0;
+  while (current && guard < maxDepth) {
+    guard += 1;
+    const source = current._debugSource;
+    if (source?.fileName && source.lineNumber != null && source.lineNumber > 0) {
+      return {
+        fileName: source.fileName,
+        lineNumber: source.lineNumber,
+        columnNumber: source.columnNumber,
+      };
+    }
+    current = current.return as typeof current;
+  }
+  return null;
+};
+
+/**
+ * Compress delivery hops (excluding API) into one chain string.
+ * Labels/paths come from runtime hops only — host-agnostic.
+ */
+export const buildViaChain = (
+  hops: ValueTraceHop[],
+): { chain: string; transforms: string[] } => {
+  const parts: string[] = [];
+  const transforms: string[] = [];
+
+  const pushPart = (part: string) => {
+    const trimmed = part.trim();
+    if (!trimmed || isNoiseName(trimmed)) {
+      return;
+    }
+    if (/\.(deps|next|queue)(\.|$|\[)/.test(trimmed) || /components\.\//.test(trimmed)) {
+      return;
+    }
+    if (parts[parts.length - 1] === trimmed) {
+      return;
+    }
+    parts.push(trimmed);
+  };
+
+  for (const hop of hops) {
+    if (hop.kind === 'api') {
+      continue;
+    }
+    if (hop.kind === 'transform') {
+      const hint = hop.transform ?? hop.label;
+      if (hint && !transforms.includes(hint)) {
+        transforms.push(hint);
+      }
+      continue;
+    }
+    if (hop.kind === 'state') {
+      pushPart(hop.fieldPath ? `state · ${hop.fieldPath}` : `state · ${hop.label}`);
+      continue;
+    }
+    if (hop.kind === 'context') {
+      pushPart(hop.fieldPath ? `${hop.label} · ${hop.fieldPath}` : hop.label);
+      continue;
+    }
+    if (hop.kind === 'prop') {
+      const path = hop.fieldPath ?? hop.label;
+      pushPart(path.startsWith('props') ? path : `props.${path}`);
+      continue;
+    }
+    if (hop.kind === 'render') {
+      pushPart(hop.label);
+    }
+  }
+
+  return { chain: parts.join(' → '), transforms };
+};
+
+export type ShareMeta = {
+  componentName?: string;
+  fileLabel?: string;
+};
+
 /** Backend share text — host-agnostic; never present estimated paths as proven. */
 export const buildBackendShareText = (
   hops: ValueTraceHop[],
-  _screenText?: string,
+  meta?: ShareMeta,
 ): string | null => {
   const apiHop = hops.find((hop) => hop.kind === 'api');
   if (!apiHop) {
     return null;
   }
-  const contextHop = hops.find((hop) => hop.kind === 'context');
+  const via = buildViaChain(hops);
   const lines = [
     `API: ${apiHop.endpointName ?? apiHop.label}`,
     '',
@@ -1099,11 +1242,20 @@ export const buildBackendShareText = (
     }
   }
 
-  if (contextHop) {
+  if (via.chain) {
     lines.push('');
-    lines.push(
-      `Via Context: ${contextHop.label}${contextHop.fieldPath ? ` · ${contextHop.fieldPath}` : ''}`,
-    );
+    lines.push(`Via: ${via.chain}`);
+    for (const transform of via.transforms) {
+      lines.push(`↳ ${transform}`);
+    }
+  }
+
+  if (meta?.componentName) {
+    lines.push('');
+    lines.push(`Component: ${meta.componentName}`);
+  }
+  if (meta?.fileLabel) {
+    lines.push(`File: ${meta.fileLabel}`);
   }
 
   return lines.join('\n');

@@ -83,6 +83,43 @@ export const findValueReferencePath = (
   return null;
 };
 
+const isHookPlumbingState = (state: unknown): boolean => {
+  if (state == null || typeof state !== 'object') {
+    return false;
+  }
+  if (Array.isArray(state)) {
+    return false;
+  }
+  const record = state as Record<string, unknown>;
+  // useEffect / useLayoutEffect linked list cell
+  if ('deps' in record && ('create' in record || 'destroy' in record || 'tag' in record)) {
+    return true;
+  }
+  // useReducer / queue update queue cell
+  if ('queue' in record && 'memoizedState' in record) {
+    return true;
+  }
+  return false;
+};
+
+/** Unwrap useMemo/useCallback cell `[value, deps]` → value only. */
+const unwrapHookMemoizedState = (state: unknown): unknown[] => {
+  if (isHookPlumbingState(state)) {
+    return [];
+  }
+  if (Array.isArray(state) && state.length === 2 && Array.isArray(state[1])) {
+    const value = state[0];
+    if (value !== undefined && value !== null && typeof value === 'object') {
+      return [value];
+    }
+    return [];
+  }
+  if (state !== undefined && state !== null && (typeof state === 'object' || Array.isArray(state))) {
+    return [state];
+  }
+  return [];
+};
+
 const collectHookStateValues = (fiber: Fiber): unknown[] => {
   const values: unknown[] = [];
   let hook: { memoizedState?: unknown; next?: unknown } | null = fiber.memoizedState as
@@ -91,14 +128,7 @@ const collectHookStateValues = (fiber: Fiber): unknown[] => {
   let guard = 0;
   while (hook && guard < 80) {
     guard += 1;
-    const state = hook.memoizedState;
-    if (
-      state !== undefined &&
-      state !== null &&
-      (typeof state === 'object' || Array.isArray(state))
-    ) {
-      values.push(state);
-    }
+    values.push(...unwrapHookMemoizedState(hook.memoizedState));
     hook = hook.next as typeof hook;
   }
   return values;
@@ -147,6 +177,10 @@ export const collectBagRelayHits = (
   ) => {
     const path = findValueReferencePath(bag, propValue, '', 0, 8);
     if (!path) {
+      return;
+    }
+    // Reject Next/React hook plumbing paths (deps → page component tree, etc.)
+    if (/\.(deps|next|queue|baseQueue)(\.|$|\[)/.test(path) || /components\.\//.test(path)) {
       return;
     }
     const fullPath = `${prefix}.${path}`;

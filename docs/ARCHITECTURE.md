@@ -130,7 +130,7 @@ sequenceDiagram
   Match-->>Panel: DomPropMatch
   Panel->>Resolve: match + snapshot
   Resolve-->>Panel: valueTrace hops
-  Panel->>User: API share + hop cards
+  Panel->>User: summary API + Via + File
 ```
 
 ### 파이프라인 단계
@@ -143,12 +143,35 @@ sequenceDiagram
    같은 파일
 4. **resolveDomMatch** — 매칭 결과를 API·Context 소스로 연결  
    [`provenance/resolve.ts`](../packages/react/src/provenance/resolve.ts)
-5. **buildValueTrace** — hop 카드용 추적열 (api → state → context → transform → prop → render)  
+5. **buildValueTrace** — hop 추적열 (api → state → context → transform → prop → render)  
    [`provenance/value-trace.ts`](../packages/react/src/provenance/value-trace.ts)
-6. **ValueInspectPanel** — 출처 UI + 백엔드 공유 카드  
+6. **ValueInspectPanel** — **요약**(클릭값 · Source · API endpoint/payload/path · Via) + **상세 접힘**(hop · 매칭 prop)  
    [`inspect/ValueInspectPanel.tsx`](../packages/react/src/inspect/ValueInspectPanel.tsx)
 
 오케스트레이션: [`overlay/DataflowOverlay.tsx`](../packages/react/src/overlay/DataflowOverlay.tsx) 의 pick 핸들러가 fiber 등록·inspect 모드 전환을 담당한다.
+
+### Pick 결과 UI (요약 우선)
+
+```mermaid
+flowchart TB
+  source["Source 카드 · path + 복사"]
+  summary["요약 카드"]
+  detail["상세 접힘"]
+
+  source --> name["컴포넌트명"]
+  source --> path["file:line:col"]
+  summary --> click["클릭한 값"]
+  summary --> api["1. API endpoint + payload + response path"]
+  summary --> via["2. Via 전달·가공 체인"]
+  detail --> hops["hop 카드열"]
+  detail --> match["매칭 prop"]
+```
+
+- **1순위:** API endpoint + payload + response path (불변)
+- **2순위:** Via = state / context / props / transform / render를 ` → ` 한 줄로 (`buildViaChain`)
+- Source: Fiber `_debugSource` 전체 경로 + 복사 (React DevTools 형식). 없으면 DEV source 안내
+- Response path는 **클릭 DOM 텍스트에 등장한 leaf만** (컴포넌트 전체 덤프 아님, related 상한 8)
+- 라벨·path는 런타임 hop만 — 호스트 필드명 하드코딩 없음
 
 ## 5. 텍스트 매칭 / provenance
 
@@ -227,7 +250,7 @@ flowchart LR
 `matchKind`: `prop` | `context` | `rtk` (`rtk` = API cache hit, TanStack 포함)  
 owner가 page shell이면 `ownerFiberId` / nearby로 실제 데이터 보유 컴포넌트로 넘어갈 수 있다.
 
-## 6. 백엔드 공유 카드
+## 6. 백엔드 공유 / 요약 카드
 
 복사 텍스트 포맷 (`buildBackendShareText`) — **호스트 무관**, 추정 path를 확정처럼 쓰지 않음:
 
@@ -239,14 +262,20 @@ Payload:
 
 Response path: <path>
 
-Via Context: <ContextName> · context.<path>   # Context에서 읽힌 경우
+Via: state · <path> → props.<name> → <ComponentName>
+↳ <transform hint>   # 있을 때만
+
+Component: <displayName>
+File: <fullPath>:line:col
 ```
 
 - path·value 기준 중복 제거
 - `pathConfidence: estimated` 이면 `Response path (estimated — verify):`
 - leaf 이름만 다르다고 mapper hop을 만들지 않음
-- Context-only pick이어도 leaf exact로 API cache를 찾으면 **공유 카드(상단)에 API**를 채움
-- UI hop 순서: **API → state (hook) → Context/store → props → 화면**
+- Context-only pick이어도 leaf exact로 API cache를 찾으면 **요약에 API**를 채움
+- UI: **요약(Source → API endpoint/payload/path → Via)** 기본 노출, hop/매칭 prop은 **상세 접힘**
+- Source 카드: Fiber `_debugSource` 전체 경로 `file:line:col` + 복사 (React DevTools 형식)
+- Response path는 **클릭 DOM 텍스트에 등장하는 leaf만** (컴포넌트 전체 props/API 덤프 아님, related 상한 8)
 
 ## 7. 호스트 연동 요약
 
@@ -329,7 +358,7 @@ flowchart TD
 클릭 · ProductCard
 
 API 응답 (1순위)
-<mutationKey> · tanstack mutation
+/api/catalog/items · tanstack mutation
 payload: { …variables… }
 response: result[N].{…}
 
