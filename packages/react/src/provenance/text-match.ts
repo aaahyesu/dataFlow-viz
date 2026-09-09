@@ -81,7 +81,7 @@ export const extractListTokens = (text: string): string[] => {
 };
 
 /**
- * Prefer `|` row segments when present (e.g. "인천 출발|가이드…|예약인원…").
+ * Prefer `|` row segments when present (e.g. "CityA · row|guide…|seats…").
  * Falls back to list tokens.
  */
 export const extractUiSegments = (text: string): string[] => {
@@ -97,7 +97,11 @@ export const extractUiSegments = (text: string): string[] => {
 
 /**
  * True when a leaf string contributes to composed UI text.
- * Short values (e.g. city "인천", airline "CarrierX") count when they appear
+ * Short values (e.g. city "Seoul", carrier code) count when they appear
+ * as a whole segment or as a substring inside a longer segment
+ * (length ≥ 2).
+ *
+ * @example segment "CarrierXCityA row" contains "CityA" / "CarrierX"
  * inside a `|` / list segment — not only when they head the segment.
  */
 export const stringContributesToNeedle = (value: string, needle: string): boolean => {
@@ -117,7 +121,7 @@ export const stringContributesToNeedle = (value: string, needle: string): boolea
       ) {
         return true;
       }
-      // "CarrierX인천 출발" contains "인천" / "CarrierX" (length ≥ 2)
+      // "CarrierXCityA row" contains "CityA" / "CarrierX" (length ≥ 2)
       if (asString.length >= 2 && segment.includes(asString)) {
         return true;
       }
@@ -152,6 +156,10 @@ export const scoreLiteralMatch = (literal: string, needle: string): number => {
   if (right.includes(left) && left.length >= minIncludeLen) {
     // Prevent tiny field values from claiming a huge composed UI string
     if (isRichNeedle && left.length * 3 < right.length) {
+      // Substantial titles / names still count (couponName, product title, …)
+      if (left.length >= 10) {
+        return 220 + Math.min(left.length, 80);
+      }
       return 60 + left.length;
     }
     // Short number inside a multi-number composed string → weak alone
@@ -168,7 +176,7 @@ export const scoreLiteralMatch = (literal: string, needle: string): number => {
   const leftDate = toDateDigits(left);
   const rightDates = extractDateTokens(right);
   if (leftDate && rightDates.includes(leftDate)) {
-    // Date-only hit inside a long itinerary ("출발 : 인천 … XX123 …") is a weak signal
+    // Date-only hit inside a long itinerary row is a weak signal
     if (isRichNeedle || rightDates.length >= 2 || right.length > 36) {
       return 70;
     }
@@ -229,17 +237,18 @@ export const isRichCompositeText = (text: string): boolean => {
   );
 };
 
-/** GNB·사이트 설정 등 네비/레이아웃용 context 필드 (상품 본문과 혼동 방지) */
+/** Nav / site-config layout fields — reject as owners of rich product copy */
 export const isSiteConfigFieldPath = (path: string): boolean =>
-  /(^|\.)(main(Pc|Mo)?Gnb|serverRenderedNav|gnb|webSite|website|siteNo|menuNo|navMenu|headerMenu|footerMenu|layoutConfig)(\.|$|[A-Z])/i.test(
+  /(^|\.)(main(Pc|Mo)?\w*(Gnb|Nav|Header|Menu)|serverRendered\w*|gnb|webSite|website|siteNo|menuNo|navMenu|headerMenu|footerMenu|layoutConfig)(\.|$|[A-Z])/i.test(
     path,
   ) ||
-  /gnbCategory|parentGnbCategory|siteNo|categoryNo|subCategories$/i.test(path) ||
-  /(^|\.)serverRenderedNav(\.|$)/i.test(path);
+  /(Gnb|Nav|Header)Category|parent\w*Category|webSite\w*|siteNo|categoryNo|subCategories$/i.test(
+    path,
+  );
 
 /**
  * Fraction of needle length covered by related field string values.
- * Tiny IDs (siteNo=2) must not claim a long product marketing string.
+ * Tiny layout IDs (siteNo=2) must not claim a long product marketing string.
  */
 export const relatedFieldsCoverageRatio = (
   needle: string,
@@ -261,6 +270,12 @@ export const relatedFieldsCoverageRatio = (
     }
     seen.add(raw);
     if (typeof field.value === 'number' || /^\d+$/.test(raw)) {
+      const num = typeof field.value === 'number' ? field.value : Number(raw);
+      // Formatted prices in the needle ("30,000") should count toward coverage
+      if (Number.isFinite(num) && num >= 1000 && extractPriceTokens(needleNorm).includes(num)) {
+        covered += Math.min(String(num).length + 2, 8);
+        continue;
+      }
       // Numbers contribute little to long marketing copy
       covered += Math.min(raw.length, 2);
       continue;
@@ -285,7 +300,13 @@ export const hasInsufficientMultiFieldCoverage = (
   if (needleNorm.length < 28 && !isRichCompositeText(needleNorm)) {
     return false;
   }
-  return relatedFieldsCoverageRatio(needleNorm, relatedFields) < minRatio;
+  const ratio = relatedFieldsCoverageRatio(needleNorm, relatedFields);
+  // Card UIs: one long title + price numbers often cover ~25–40% of the blob
+  const hasLongString = relatedFields.some(
+    (field) => typeof field.value === 'string' && normalizeText(field.value).length >= 10,
+  );
+  const threshold = hasLongString ? Math.min(minRatio, 0.22) : minRatio;
+  return ratio < threshold;
 };
 
 /** 상품/여정 UI 문자열이 GNB·사이트 설정 bag에 weak 매칭된 경우 */
@@ -474,7 +495,11 @@ export type ScoredPath = {
 };
 
 export const isStrongMatchQuality = (quality?: MatchQuality): boolean =>
-  quality === 'exact' || quality === 'literal' || quality === 'joined' || quality === 'multi-field';
+  quality === 'exact' ||
+  quality === 'literal' ||
+  quality === 'joined' ||
+  quality === 'multi-field' ||
+  quality === 'coverage';
 
 /** Number appears as its own token in text (not as part of a larger number). */
 const numberAppearsAsToken = (needle: string, value: number): boolean => {
@@ -483,7 +508,20 @@ const numberAppearsAsToken = (needle: string, value: number): boolean => {
     return false;
   }
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?<!\\d)${escaped}(?!\\d)`).test(needle);
+  if (new RegExp(`(?<!\\d)${escaped}(?!\\d)`).test(needle)) {
+    return true;
+  }
+  // UI often shows 30000 as "30,000"
+  if (value >= 1000 && extractPriceTokens(needle).includes(value)) {
+    return true;
+  }
+  if (value >= 1000) {
+    const withComma = value.toLocaleString('en-US');
+    if (needle.includes(withComma)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 const leafKeyName = (fullPath: string): string => {
@@ -587,7 +625,7 @@ export const collectSiblingFieldHits = (
       continue;
     }
 
-    // string[] / number[] (e.g. regions: ["인천"]) — items compose UI with join(' / ')
+    // string[] / number[] (e.g. regions: ["CityA"]) — items compose UI with join(' / ')
     if (Array.isArray(child)) {
       const allPrimitive = child.every(
         (item) =>
@@ -932,7 +970,7 @@ export const pruneRedundantNumericRelated = (
 };
 
 const KEY_BOOST =
-  /^(title|name|label|text|caption|.*[Dd]ate.*|.*[Cc]ount.*|.*[Nn]umber.*|.*[Pp]rice.*|.*[Aa]mount.*|.*[Cc]it(y|ies).*|.*[Ss]eat.*|.*[Ff]light.*|.*[Tt]ag.*)$/;
+  /^(title|name|label|text|caption|badge|coupon|.*[Dd]ate.*|.*[Cc]ount.*|.*[Nn]umber.*|.*[Pp]rice.*|.*[Aa]mount.*|.*[Dd]iscount.*|.*[Ee]xpire.*|.*[Cc]it(y|ies).*|.*[Ss]eat.*|.*[Ff]light.*|.*[Tt]ag.*)$/;
 
 /**
  * Score an object whose several leaf fields together compose the UI string
@@ -950,6 +988,19 @@ export const scoreObjectCoverage = (
   let coverage = 0;
   let hits = 0;
   const dateTokens = extractDateTokens(needle);
+  const priceTokens = extractPriceTokens(needle);
+  const related: RelatedFieldHit[] = [];
+
+  const pushHit = (key: string, child: string | number, boost: number) => {
+    coverage += boost;
+    hits += 1;
+    related.push({
+      path: path ? `${path}.${key}` : key,
+      score: boost,
+      role: key,
+      value: child,
+    });
+  };
 
   for (const [key, child] of Object.entries(record)) {
     if (typeof child !== 'string' && typeof child !== 'number') {
@@ -960,10 +1011,26 @@ export const scoreObjectCoverage = (
       continue;
     }
 
+    // Price / amount numbers (API 30000 ↔ UI "30,000")
+    if (typeof child === 'number' && priceTokens.includes(child)) {
+      const boost = /price|amount|discount|fare|fee|cost|won|apply/i.test(key) ? 220 : 160;
+      pushHit(key, child, boost);
+      continue;
+    }
+    // Amount stored as digit string
+    if (
+      typeof child === 'string' &&
+      /^\d+$/.test(asString) &&
+      priceTokens.includes(Number(asString))
+    ) {
+      const boost = /price|amount|discount|fare|fee|cost|won|apply/i.test(key) ? 200 : 150;
+      pushHit(key, Number(asString), boost);
+      continue;
+    }
+
     // Flight code XX123
     if (/^[A-Z]{2}\d{2,4}$/i.test(asString) && needle.toUpperCase().includes(asString.toUpperCase())) {
-      coverage += 240;
-      hits += 1;
+      pushHit(key, child, 240);
       continue;
     }
 
@@ -974,9 +1041,12 @@ export const scoreObjectCoverage = (
       needle.includes(asString) &&
       !/^(Y|N|null|undefined)$/i.test(asString)
     ) {
-      const boost = /city|airport|destination|name|flight/i.test(key) ? 200 : 140;
-      coverage += boost;
-      hits += 1;
+      const boost = /city|airport|destination|name|flight|coupon|title|label|badge|discount|expire/i.test(
+        key,
+      )
+        ? 200
+        : 140;
+      pushHit(key, child, boost);
       continue;
     }
 
@@ -986,16 +1056,14 @@ export const scoreObjectCoverage = (
       asString.length >= 3 &&
       needle.toUpperCase().includes(asString.toUpperCase())
     ) {
-      coverage += 220;
-      hits += 1;
+      pushHit(key, child, 220);
       continue;
     }
 
     // Date field contributing one of the UI dates
     const date = toDateDigits(asString);
     if (date && dateTokens.includes(date)) {
-      coverage += 110;
-      hits += 1;
+      pushHit(key, child, 110);
       continue;
     }
 
@@ -1006,8 +1074,7 @@ export const scoreObjectCoverage = (
         ? timeMatch[1]
         : `${timeMatch[1]}:${timeMatch[2]}`;
       if (time && needle.includes(time)) {
-        coverage += 130;
-        hits += 1;
+        pushHit(key, child, 130);
       }
     }
   }
@@ -1016,9 +1083,19 @@ export const scoreObjectCoverage = (
     return null;
   }
 
+  // Prefer a contributing leaf path over the object container (e.g. result[0].name vs result[0])
+  const primary =
+    [...related]
+      .filter((hit) => typeof hit.value === 'string')
+      .sort(
+        (left, right) =>
+          String(right.value).length - String(left.value).length || right.score - left.score,
+      )[0] ?? related[0];
+
   return {
-    path: path || 'value',
+    path: primary?.path ?? (path || 'value'),
     score: coverage + hits * 30 + 100,
+    relatedPaths: related.length >= 2 ? related : undefined,
     quality: 'coverage',
   };
 };
@@ -1112,6 +1189,7 @@ export const walkValueForTextScored = (
         quality: joined.quality,
       };
     }
+    let bestObjectChild: ScoredPath | null = null;
     for (let index = 0; index < Math.min(value.length, 40); index += 1) {
       const hit = walkValueForTextScored(
         value[index],
@@ -1123,6 +1201,30 @@ export const walkValueForTextScored = (
       if (hit && (!best || hit.score > best.score)) {
         best = hit;
       }
+      // Prefer element-level leaf/related over a bare array-container join
+      if (
+        hit &&
+        value[index] !== null &&
+        typeof value[index] === 'object' &&
+        (!bestObjectChild ||
+          (hit.relatedPaths?.length ?? 0) > (bestObjectChild.relatedPaths?.length ?? 0) ||
+          ((hit.relatedPaths?.length ?? 0) === (bestObjectChild.relatedPaths?.length ?? 0) &&
+            hit.score > bestObjectChild.score))
+      ) {
+        bestObjectChild = hit;
+      }
+    }
+    if (
+      bestObjectChild &&
+      best &&
+      best.path === (path || 'value') &&
+      ((bestObjectChild.relatedPaths?.length ?? 0) >= 2 ||
+        bestObjectChild.quality === 'exact' ||
+        bestObjectChild.quality === 'literal' ||
+        bestObjectChild.quality === 'multi-field' ||
+        bestObjectChild.quality === 'coverage')
+    ) {
+      return bestObjectChild;
     }
     return best;
   }

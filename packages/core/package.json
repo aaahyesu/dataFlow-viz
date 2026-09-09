@@ -14,7 +14,11 @@
     }
   },
   "files": ["dist"],
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/index.js",
+    "./dist/http-call-registry.js",
+    "./dist/query-client-registry.js"
+  ],
   "scripts": {
     "build": "tsup src/index.ts --format esm --dts --clean",
     "dev": "tsup src/index.ts --format esm --dts --watch",

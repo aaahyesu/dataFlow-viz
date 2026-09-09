@@ -4,16 +4,45 @@ import {
   type DataflowAdapter,
   type SourceStatus,
 } from '@dataflow-viz/core';
-import type { Query, QueryClient, QueryKey } from '@tanstack/query-core';
+
+/**
+ * Structural QueryClient shape.
+ * Avoid importing TanStack's QueryClient class — duplicate installs
+ * (host vs linked lib) make `#private` fields nominally incompatible.
+ */
+export type TanstackQueryClientLike = {
+  getQueryCache: () => {
+    getAll: () => ReadonlyArray<TanstackQueryLike>;
+    subscribe: (listener: () => void) => () => void;
+  };
+  getMutationCache: () => {
+    getAll: () => ReadonlyArray<TanstackMutationLike>;
+    subscribe: (listener: () => void) => () => void;
+  };
+};
+
+type TanstackQueryLike = {
+  queryHash: string;
+  queryKey: readonly unknown[];
+  state: { status: string };
+  isStale: () => boolean;
+  getObserversCount: () => number;
+};
+
+type TanstackMutationLike = {
+  mutationId: number;
+  state: { status: string };
+  options: { mutationKey?: readonly unknown[] };
+};
 
 export type TanstackAdapterOptions = {
-  queryClient: QueryClient;
+  queryClient: TanstackQueryClientLike;
   id?: string;
   /** Include mutations (default true) */
   trackMutations?: boolean;
 };
 
-const keyLabel = (queryKey: QueryKey): string => {
+const keyLabel = (queryKey: readonly unknown[]): string => {
   try {
     return JSON.stringify(queryKey);
   } catch {
@@ -21,7 +50,7 @@ const keyLabel = (queryKey: QueryKey): string => {
   }
 };
 
-const toStatus = (query: Query): SourceStatus => {
+const toStatus = (query: TanstackQueryLike): SourceStatus => {
   const status = query.state.status;
   if (status === 'pending') {
     return 'pending';
@@ -52,7 +81,7 @@ export const tanstackAdapter = (options: TanstackAdapterOptions): DataflowAdapte
       const knownQueries = new Set<string>();
       const knownMutations = new Set<number>();
 
-      const syncQuery = (query: Query) => {
+      const syncQuery = (query: TanstackQueryLike) => {
         const sourceId = querySourceId(query.queryHash);
         knownQueries.add(sourceId);
         api.upsertSource({

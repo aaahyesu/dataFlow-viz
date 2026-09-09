@@ -9,6 +9,7 @@ import {
   findEntryByEndpointName,
   formatRtkLabel,
   hookTypeToEndpointName,
+  matchDtoFieldsToRtkQueries,
   matchValueToHookResults,
   matchValueToRtkQueries,
   type RtkQueryEntry,
@@ -126,22 +127,56 @@ const resolveFromFiberHooks = (
   const hookResults = collectRtkHookResults(fiber);
   const hookMatch = matchValueToHookResults(value, propName, hookResults);
   if (hookMatch) {
-    hits.push({
-      kind: 'local-hook',
-      label: formatRtkLabel(hookMatch.entry),
-      detail: hookMatch.pathInData ? `data.${hookMatch.pathInData}` : undefined,
-      viaComponentId: componentId,
-      viaComponentName: componentName,
-      confidence: hookMatch.confidence,
-      sourceId: rtkSourceId(hookMatch.entry),
-      dataPath: hookMatch.pathInData,
-      valuePreview: previewValue(
-        hookMatch.pathInData
-          ? getValueAtPath(hookMatch.entry.data, hookMatch.pathInData)
-          : hookMatch.entry.data,
-      ),
-    });
-    return hits;
+    const cacheHit = findEntryByEndpointName(rtkQueries, hookMatch.entry.endpointName);
+    const resolved =
+      cacheHit ?? (hookMatch.entry.data != null ? hookMatch.entry : undefined);
+    if (resolved?.data != null) {
+      hits.push({
+        kind: cacheHit ? 'rtk' : 'local-hook',
+        label: cacheHit ? formatApiCacheLabel(cacheHit) : formatRtkLabel(hookMatch.entry),
+        detail: hookMatch.pathInData
+          ? `data.${hookMatch.pathInData}`
+          : cacheHit
+            ? `cache · ${cacheHit.reducerPath}`
+            : undefined,
+        viaComponentId: componentId,
+        viaComponentName: componentName,
+        confidence: hookMatch.confidence,
+        sourceId: cacheHit ? rtkSourceId(cacheHit) : rtkSourceId(hookMatch.entry),
+        dataPath: hookMatch.pathInData,
+        valuePreview: previewValue(
+          hookMatch.pathInData
+            ? getValueAtPath(resolved.data, hookMatch.pathInData)
+            : resolved.data,
+        ),
+      });
+      return hits;
+    }
+    // Heuristic hook with no payload (e.g. Download mutation name⊃coupon) — keep searching
+  }
+
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const dtoHit = matchDtoFieldsToRtkQueries(value as Record<string, unknown>, rtkQueries);
+    if (dtoHit) {
+      hits.push({
+        kind: 'rtk',
+        label: formatApiCacheLabel(dtoHit.entry),
+        detail: dtoHit.pathInData
+          ? `cache · data.${dtoHit.pathInData}`
+          : `cache · ${dtoHit.entry.reducerPath}`,
+        viaComponentId: componentId,
+        viaComponentName: componentName,
+        confidence: dtoHit.confidence,
+        sourceId: rtkSourceId(dtoHit.entry),
+        dataPath: dtoHit.pathInData,
+        valuePreview: previewValue(
+          dtoHit.pathInData
+            ? getValueAtPath(dtoHit.entry.data, dtoHit.pathInData)
+            : dtoHit.entry.data,
+        ),
+      });
+      return hits;
+    }
   }
 
   const hookTypes = fiber._debugHookTypes ?? [];
@@ -154,15 +189,18 @@ const resolveFromFiberHooks = (
       continue;
     }
     const cacheHit = findEntryByEndpointName(rtkQueries, endpointGuess);
+    if (!cacheHit?.data) {
+      continue;
+    }
     hits.push({
       kind: 'rtk',
-      label: cacheHit ? formatApiCacheLabel(cacheHit) : endpointGuess,
+      label: formatApiCacheLabel(cacheHit),
       detail: hookType,
       viaComponentId: componentId,
       viaComponentName: componentName,
       confidence: 'name',
-      sourceId: cacheHit ? rtkSourceId(cacheHit) : undefined,
-      valuePreview: cacheHit ? previewValue(cacheHit.data) : undefined,
+      sourceId: rtkSourceId(cacheHit),
+      valuePreview: previewValue(cacheHit.data),
     });
   }
 
@@ -446,7 +484,7 @@ export const resolvePropSources = (
     .slice(1)
     .map((id) => ({ id, fiber: getFiberForComponent(id), name: tree.nameById.get(id) ?? id }));
 
-  const rtkQueries = collectApiCacheEntries(listRegisteredFibers());
+  const rtkQueries = collectApiCacheEntries(listRegisteredFibers(), selectedFiber);
 
   const propKeys = selectedFiber?.memoizedProps
     ? Object.keys(selectedFiber.memoizedProps).filter((key) => key !== 'children')
@@ -603,12 +641,182 @@ export const resolveDomMatch = (
   snapshot: GraphSnapshot,
   tree: TreeLike,
   domText: string,
+  propsOverride?: Record<string, unknown> | null,
+  seedFiber?: Fiber | null,
 ): ResolvedPropSource | null => {
   const ownerId = match.ownerFiberId ?? selectedId;
   const ownerName = match.ownerName ?? tree.nameById.get(ownerId) ?? ownerId;
-  const ownerFiber = getFiberForComponent(ownerId);
+  const ownerFiber = getFiberForComponent(ownerId) ?? seedFiber ?? null;
 
-  const rtkQueries = collectApiCacheEntries(listRegisteredFibers());
+  const rtkQueries = collectApiCacheEntries(listRegisteredFibers(), ownerFiber);
+
+  const propsBag =
+    ownerFiber?.memoizedProps ??
+    propsOverride ??
+    null;
+
+  const resolvePropValue = (propName: string): unknown => {
+    if (propsBag && propName in propsBag) {
+      return propsBag[propName];
+    }
+    return undefined;
+  };
+
+  const dtoBagForMatch = (propValue: unknown): unknown => {
+    if (propValue && typeof propValue === 'object' && !Array.isArray(propValue)) {
+      const record = propValue as Record<string, unknown>;
+      // Prefer nested card/entity bags: { coupon: { title, … } }
+      for (const key of ['coupon', 'item', 'card', 'data', 'product', 'value']) {
+        const nested = record[key];
+        if (
+          nested &&
+          typeof nested === 'object' &&
+          !Array.isArray(nested) &&
+          ('title' in (nested as object) ||
+            'couponCode' in (nested as object) ||
+            'couponName' in (nested as object) ||
+            'discountPrice' in (nested as object))
+        ) {
+          return nested;
+        }
+      }
+      if (
+        'title' in record ||
+        'couponCode' in record ||
+        'discountPrice' in record ||
+        'couponName' in record
+      ) {
+        return record;
+      }
+      return propValue;
+    }
+    // Leaf string prop — use full props bag / nested entity
+    if (propsBag) {
+      for (const key of ['coupon', 'item', 'card', 'data', 'product']) {
+        const nested = propsBag[key];
+        if (
+          nested &&
+          typeof nested === 'object' &&
+          !Array.isArray(nested) &&
+          ('title' in (nested as object) ||
+            'couponCode' in (nested as object) ||
+            'discountPrice' in (nested as object))
+        ) {
+          return nested;
+        }
+      }
+      if (
+        'title' in propsBag ||
+        'couponCode' in propsBag ||
+        'discountPrice' in propsBag ||
+        'couponName' in propsBag
+      ) {
+        return propsBag;
+      }
+    }
+    return propValue;
+  };
+
+  const ensureApiSources = (
+    sources: PropDataSource[],
+    propValue: unknown,
+  ): PropDataSource[] => {
+    if (sources.some((source) => source.kind === 'rtk' || source.kind === 'local-hook')) {
+      return sources;
+    }
+    const next = [...sources];
+    const dtoCandidate = dtoBagForMatch(propValue);
+    if (dtoCandidate && typeof dtoCandidate === 'object' && !Array.isArray(dtoCandidate)) {
+      const dtoHit = matchDtoFieldsToRtkQueries(
+        dtoCandidate as Record<string, unknown>,
+        rtkQueries,
+      );
+      if (dtoHit) {
+        next.push({
+          kind: 'rtk',
+          label: formatApiCacheLabel(dtoHit.entry),
+          detail: dtoHit.pathInData
+            ? `cache · data.${dtoHit.pathInData}`
+            : `cache · ${dtoHit.entry.reducerPath}`,
+          viaComponentId: ownerId,
+          viaComponentName: ownerName,
+          confidence: dtoHit.confidence,
+          sourceId: rtkSourceId(dtoHit.entry),
+          dataPath: dtoHit.pathInData,
+          valuePreview: previewValue(
+            dtoHit.pathInData
+              ? getValueAtPath(dtoHit.entry.data, dtoHit.pathInData)
+              : dtoHit.entry.data,
+          ),
+        });
+        return next;
+      }
+    }
+    if (domText.trim().length >= 2) {
+      let bestEntry: (typeof rtkQueries)[number] | null = null;
+      let bestPath: string | undefined;
+      let bestScore = 0;
+      for (const entry of rtkQueries) {
+        if (entry.data == null) {
+          continue;
+        }
+        const textPath = walkValueForTextScored(entry.data, domText, '', 0, 8);
+        if (!textPath) {
+          continue;
+        }
+        const minScore =
+          textPath.quality === 'coverage' || textPath.quality === 'multi-field'
+            ? 150
+            : textPath.quality === 'token-overlap'
+              ? 280
+              : 180;
+        if (textPath.score < minScore) {
+          continue;
+        }
+        if (
+          !filterApiCacheDomHit(
+            entry,
+            domText,
+            textPath.score,
+            textPath.quality,
+            textPath.relatedPaths,
+          )
+        ) {
+          continue;
+        }
+        const ranked = rankApiCacheEntry(
+          entry,
+          textPath.score,
+          textPath.quality,
+          textPath.relatedPaths,
+          domText,
+        );
+        if (ranked > bestScore) {
+          bestScore = ranked;
+          bestEntry = entry;
+          bestPath = textPath.path;
+        }
+      }
+      if (bestEntry) {
+        next.push({
+          kind: 'rtk',
+          label: formatApiCacheLabel(bestEntry),
+          detail: bestPath
+            ? `cache · data.${bestPath}`
+            : `cache · ${bestEntry.reducerPath}`,
+          viaComponentId: ownerId,
+          viaComponentName: ownerName,
+          confidence: 'nested',
+          sourceId: rtkSourceId(bestEntry),
+          dataPath: bestPath,
+          valuePreview: previewValue(
+            bestPath ? getValueAtPath(bestEntry.data, bestPath) : bestEntry.data,
+          ),
+        });
+      }
+    }
+    return next;
+  };
 
   // API cache match (RTK ∪ TanStack — no prop/context owner required)
   if (match.matchKind === 'rtk') {
@@ -667,16 +875,78 @@ export const resolveDomMatch = (
     };
   }
 
-  // Prefer normal prop resolve when the prop actually exists on the owner
-  // (skip when multi-field compose — needs relatedFields in the trace)
-  if (match.matchKind !== 'context' && !(match.relatedFields && match.relatedFields.length > 1)) {
+  // Prefer normal prop resolve when the prop actually exists on the owner.
+  // Keep multi-field relatedPaths for compose UI — still resolve props so API
+  // cache / hook linkage is not skipped (mapped DTOs need text→API deepen).
+  if (match.matchKind !== 'context') {
     const all = resolvePropSources(ownerId, snapshot, tree, {
       domText,
       nestedPropPath: match.nestedPath,
     });
     const hit = all.find((item) => item.propName === match.propName);
     if (hit) {
-      return hit;
+      const value = resolvePropValue(match.propName);
+      const sources = ensureApiSources(hit.sources, value);
+      const valueTrace = buildValueTrace({
+        selectedId: ownerId,
+        selectedName: ownerName,
+        propName: match.propName,
+        propValue: value ?? propsBag,
+        nestedPropPath: match.nestedPath,
+        domText,
+        sources,
+        relayNames: [],
+        snapshot,
+        tree,
+        rtkQueries,
+        relatedFields: match.relatedFields,
+      });
+      return {
+        ...hit,
+        sources,
+        chain: buildChain(match.propName, sources, []),
+        valueTrace,
+      };
+    }
+
+    // Fiber registry empty / truncated — still resolve from captured props + caches
+    if (propsBag && match.propName in propsBag) {
+      const value = resolvePropValue(match.propName);
+      const sources = ensureApiSources(
+        [
+          {
+            kind: 'parent',
+            label: ownerName,
+            detail: `props.${match.propName}`,
+            viaComponentId: ownerId,
+            viaComponentName: ownerName,
+            confidence: 'exact',
+            valuePreview: previewValue(value),
+          },
+        ],
+        value,
+      );
+      const valueTrace = buildValueTrace({
+        selectedId: ownerId,
+        selectedName: ownerName,
+        propName: match.propName,
+        propValue: value ?? propsBag,
+        nestedPropPath: match.nestedPath,
+        domText,
+        sources,
+        relayNames: [],
+        snapshot,
+        tree,
+        rtkQueries,
+        relatedFields: match.relatedFields,
+      });
+      return {
+        propName: match.propName,
+        preview: previewValue(value),
+        sources,
+        chain: buildChain(match.propName, sources, []),
+        valueTrace,
+      };
     }
   }
 
@@ -767,7 +1037,13 @@ export const resolveDomMatch = (
       if (!filterApiCacheDomHit(entry, domText, textPath.score, textPath.quality, textPath.relatedPaths)) {
         continue;
       }
-      const ranked = rankApiCacheEntry(entry, textPath.score, textPath.quality);
+      const ranked = rankApiCacheEntry(
+        entry,
+        textPath.score,
+        textPath.quality,
+        textPath.relatedPaths,
+        domText,
+      );
       if (!bestText || ranked > bestText.score) {
         bestText = {
           entry,

@@ -6,11 +6,13 @@ import {
   isFrameworkContextName,
 } from '../flow/trace';
 import { findEntryByEndpointName, type RtkQueryEntry } from './rtk';
-import { formatApiCacheLabel, filterApiCacheDomHit } from './api-cache';
+import { formatApiCacheLabel, filterApiCacheDomHit, resolveApiEndpointDisplay } from './api-cache';
 import { rankApiCacheEntry } from './api-quality';
 import type { PropDataSource } from './resolve';
 import { findPathForTextInValue, getValueAtPath, previewValue } from './value-preview';
 import {
+  collectSiblingFieldHits,
+  dedupeRelatedByValue,
   isStrongMatchQuality,
   isOpaqueRuntimeKey,
   isOpaqueRuntimeValue,
@@ -223,7 +225,15 @@ const findPathForExactValue = (
         (typeof expected === 'number' &&
           typeof value === 'string' &&
           value.trim() !== '' &&
-          Number(value) === expected);
+          Number(value) === expected) ||
+        (typeof expected === 'string' &&
+          typeof value === 'number' &&
+          /^\d+$/.test(expected.trim()) &&
+          Number(expected) === value) ||
+        (typeof expected === 'string' &&
+          typeof value === 'number' &&
+          /^\d{1,3}(,\d{3})+$/.test(expected.trim()) &&
+          Number(expected.replace(/,/g, '')) === value);
       if (!same) {
         return;
       }
@@ -373,6 +383,193 @@ const formatApiHopFieldPath = (
   return undefined;
 };
 
+/** True when path resolves to an object/array wrapper, not a scalar leaf. */
+const isContainerAtPath = (data: unknown, path: string | undefined): boolean => {
+  if (!path) {
+    return false;
+  }
+  const at = getValueAtPath(data, path);
+  return at !== null && at !== undefined && typeof at === 'object';
+};
+
+/**
+ * When the primary API path is a single leaf (e.g. result[0].couponName),
+ * re-scan the parent object so all DOM-visible siblings are listed
+ * (discountAmount, minApplyPrice, validityPeriod, …).
+ */
+const collectRelatedFromApiParent = (
+  data: unknown,
+  leafPath: string | undefined,
+  domText: string,
+): RelatedMatchField[] => {
+  const text = domText.trim();
+  if (!text || text.length < 2 || data == null) {
+    return [];
+  }
+
+  const parentPath = leafPath
+    ? leafPath.replace(/\.[^.\[\]]+$/, '')
+    : '';
+  const recordValue = parentPath ? getValueAtPath(data, parentPath) : data;
+  if (!recordValue || typeof recordValue !== 'object' || Array.isArray(recordValue)) {
+    // Try each array element under a shallow `result` / `data` wrapper
+    if (recordValue == null && !leafPath) {
+      return [];
+    }
+    if (Array.isArray(recordValue)) {
+      return [];
+    }
+    return [];
+  }
+
+  const prefix = parentPath || '';
+  const hits = dedupeRelatedByValue(
+    collectSiblingFieldHits(recordValue as Record<string, unknown>, text, prefix),
+  );
+  return hits.map((hit) => ({
+    path: hit.path,
+    score: hit.score,
+    role: hit.role,
+    value: hit.value,
+  }));
+};
+
+/** Map a UI DTO bag (mapped card props) onto API leaves that appear in DOM text. */
+const collectRelatedFromDtoBag = (
+  data: unknown,
+  dto: Record<string, unknown> | null | undefined,
+  domText: string,
+): RelatedMatchField[] => {
+  if (!dto || data == null || domText.trim().length < 2) {
+    return [];
+  }
+  const out: RelatedMatchField[] = [];
+  const push = (role: string, value: unknown) => {
+    if (value === null || value === undefined) {
+      return;
+    }
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      return;
+    }
+    const leafValue: string | number = typeof value === 'boolean' ? String(value) : value;
+    const path = findPathForExactValue(data, leafValue, role);
+    if (!path) {
+      // discountPrice "30,000" ↔ discountAmount 30000
+      if (typeof leafValue === 'string' && /^\d{1,3}(,\d{3})+$/.test(leafValue.trim())) {
+        const num = Number(leafValue.replace(/,/g, ''));
+        if (Number.isFinite(num)) {
+          const byNum = findPathForExactValue(data, num, role);
+          if (byNum) {
+            out.push({ path: byNum, score: 240, role, value: num });
+          }
+        }
+      }
+      return;
+    }
+    out.push({ path, score: 260, role, value: leafValue });
+  };
+
+  push('couponName', dto.title ?? dto.couponName ?? dto.name);
+  push('couponCode', dto.couponCode ?? dto.code);
+  push('discountAmount', dto.discountPrice ?? dto.discountAmount);
+  push('minApplyPrice', dto.minApplyPrice);
+  push('validityPeriod', dto.expireDate ?? dto.validityPeriod);
+  push('productNo', dto.productNo);
+
+  // expireDate "30" (string) ↔ validityPeriod 30
+  if (typeof dto.expireDate === 'string' && /^\d+$/.test(dto.expireDate.trim())) {
+    push('validityPeriod', Number(dto.expireDate));
+  }
+
+  return out;
+};
+
+const asDtoBag = (value: unknown): Record<string, unknown> | null => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    'title' in record ||
+    'couponName' in record ||
+    'discountPrice' in record ||
+    'couponCode' in record
+  ) {
+    return record;
+  }
+  for (const key of ['coupon', 'item', 'card', 'data']) {
+    const nested = record[key];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const bag = nested as Record<string, unknown>;
+      if ('title' in bag || 'couponName' in bag || 'discountPrice' in bag) {
+        return bag;
+      }
+    }
+  }
+  return null;
+};
+
+/**
+ * When reference matching locked onto a wrapper (e.g. `result`), walk DOM text
+ * inside that subtree (or the full payload) to recover leaf / multi-field paths.
+ */
+const deepenPathWithDomText = (
+  data: unknown,
+  domText: string,
+  wrapperPath: string | undefined,
+): {
+  path?: string;
+  relatedPaths?: RelatedMatchField[];
+  score: number;
+  quality?: MatchQuality;
+} | null => {
+  const text = domText.trim();
+  if (!text || text.length < 2 || data == null) {
+    return null;
+  }
+
+  const useWrapper = wrapperPath && isContainerAtPath(data, wrapperPath);
+  const root = useWrapper ? getValueAtPath(data, wrapperPath!) : data;
+  const pathPrefix = useWrapper ? wrapperPath! : '';
+  if (root == null) {
+    return null;
+  }
+
+  const hit = walkValueForTextScored(root, text, pathPrefix, 0, 8);
+  if (!hit || hit.score < 150) {
+    return null;
+  }
+  if (hit.quality === 'token-overlap' && hit.score < 350) {
+    return null;
+  }
+
+  let path = hit.path;
+  // If walk still returned the wrapper itself, prefer the strongest related leaf
+  if (
+    path &&
+    wrapperPath &&
+    (path === wrapperPath || isContainerAtPath(data, path)) &&
+    hit.relatedPaths &&
+    hit.relatedPaths.length > 0
+  ) {
+    const primary = [...hit.relatedPaths].sort(
+      (left, right) =>
+        right.score - left.score ||
+        String(right.value ?? '').length - String(left.value ?? '').length,
+    )[0];
+    if (primary) {
+      path = primary.path;
+    }
+  }
+
+  return {
+    path,
+    relatedPaths: hit.relatedPaths,
+    score: hit.score,
+    quality: hit.quality,
+  };
+};
+
 const pickBestRtkByDomText = (
   queries: RtkQueryEntry[],
   domText: string,
@@ -395,16 +592,22 @@ const pickBestRtkByDomText = (
       continue;
     }
     const hit = walkValueForTextScored(entry.data, domText, '', 0, 8);
-    if (!hit || hit.score < 150) {
+    if (!hit || hit.score < 120) {
       continue;
     }
-    if (hit.quality === 'token-overlap' && hit.score < 350) {
+    if (hit.quality === 'token-overlap' && hit.score < 280) {
       continue;
     }
     if (!filterApiCacheDomHit(entry, domText, hit.score, hit.quality, hit.relatedPaths)) {
       continue;
     }
-    const ranked = rankApiCacheEntry(entry, hit.score, hit.quality);
+    const ranked = rankApiCacheEntry(
+      entry,
+      hit.score,
+      hit.quality,
+      hit.relatedPaths,
+      domText,
+    );
     if (!best || ranked > best.score) {
       best = {
         entry,
@@ -587,28 +790,81 @@ export const buildValueTrace = (input: {
     }
   }
 
-  // Text walk only when leaf path is still unknown
-  if (!apiFieldPath && domText.trim().length >= 2) {
-    const byText = pickBestRtkByDomText(rtkQueries, domText);
-    if (byText) {
-      const strongText = isStrongMatchQuality(byText.quality) || byText.score >= 900;
-      if (!apiEntry) {
-        apiEntry = byText.entry;
-      }
-      if (byText.path && strongText && byText.entry.endpointName === apiEntry?.endpointName) {
-        const textLeaf = byText.path.split('.').pop()?.replace(/\[\d+\]/g, '') ?? '';
-        const leafOk =
-          !propLeafName ||
-          textLeaf.toLowerCase() === propLeafName.toLowerCase() ||
-          leafNameCandidates(propLeafName).some(
-            (item) => item.toLowerCase() === textLeaf.toLowerCase(),
-          );
-        if (leafOk) {
-          apiFieldPath = byText.path;
-          pathConfidence = byText.quality === 'exact' ? 'exact' : 'estimated';
+  // Text walk when leaf path is unknown, OR deepen when path is still a wrapper
+  // (props often relay `result` by reference — that must not freeze fieldPath).
+  if (domText.trim().length >= 2) {
+    const pathIsWrapper =
+      !!apiEntry?.data && (!apiFieldPath || isContainerAtPath(apiEntry.data, apiFieldPath));
+    const leafIsWrapper = leafPropValue !== null && typeof leafPropValue === 'object';
+
+    if (!apiFieldPath || pathIsWrapper || leafIsWrapper) {
+      if (apiEntry?.data != null && (pathIsWrapper || leafIsWrapper)) {
+        const deepened = deepenPathWithDomText(apiEntry.data, domText, apiFieldPath);
+        if (deepened?.path) {
+          const improved =
+            !apiFieldPath ||
+            isContainerAtPath(apiEntry.data, apiFieldPath) ||
+            (deepened.relatedPaths?.length ?? 0) > 1;
+          if (improved) {
+            apiFieldPath = deepened.path;
+            pathConfidence = deepened.quality === 'exact' ? 'exact' : 'estimated';
+          }
+          if (deepened.relatedPaths?.length) {
+            relatedFromRtk = deepened.relatedPaths;
+          }
         }
       }
-      relatedFromRtk = byText.relatedPaths;
+
+      if (!apiFieldPath || (apiEntry?.data != null && isContainerAtPath(apiEntry.data, apiFieldPath)) || !apiEntry?.data) {
+        const byText = pickBestRtkByDomText(rtkQueries, domText);
+        if (byText) {
+          const strongText = isStrongMatchQuality(byText.quality) || byText.score >= 900;
+          const coverageOk =
+            byText.quality === 'coverage' ||
+            byText.quality === 'multi-field' ||
+            (byText.relatedPaths?.length ?? 0) > 1 ||
+            byText.score >= 400;
+          const currentEmpty = !apiEntry || apiEntry.data == null;
+          const betterEndpoint =
+            currentEmpty ||
+            (coverageOk &&
+              !!apiEntry &&
+              byText.entry.endpointName !== apiEntry.endpointName &&
+              byText.score >= 300);
+
+          if (!apiEntry || betterEndpoint) {
+            apiEntry = byText.entry;
+          }
+
+          if (
+            byText.path &&
+            (strongText || coverageOk) &&
+            byText.entry.endpointName === apiEntry?.endpointName
+          ) {
+            const textLeaf = byText.path.split('.').pop()?.replace(/\[\d+\]/g, '') ?? '';
+            const leafOk =
+              !propLeafName ||
+              textLeaf.toLowerCase() === propLeafName.toLowerCase() ||
+              leafNameCandidates(propLeafName).some(
+                (item) => item.toLowerCase() === textLeaf.toLowerCase(),
+              ) ||
+              (apiEntry?.data != null &&
+                (!apiFieldPath || isContainerAtPath(apiEntry.data, apiFieldPath)) &&
+                !isContainerAtPath(byText.entry.data, byText.path)) ||
+              coverageOk;
+            if (leafOk || (byText.relatedPaths?.length ?? 0) > 1) {
+              apiFieldPath = byText.path;
+              pathConfidence =
+                byText.quality === 'exact' || byText.quality === 'multi-field'
+                  ? 'exact'
+                  : 'estimated';
+            }
+          }
+          if (byText.relatedPaths?.length) {
+            relatedFromRtk = byText.relatedPaths;
+          }
+        }
+      }
     }
   }
 
@@ -620,10 +876,23 @@ export const buildValueTrace = (input: {
     }
   }
 
+  const dtoBag = asDtoBag(propValue);
+  const fromParent = apiEntry?.data
+    ? collectRelatedFromApiParent(apiEntry.data, apiFieldPath, domText)
+    : [];
+  const fromDto = apiEntry?.data
+    ? collectRelatedFromDtoBag(apiEntry.data, dtoBag, domText)
+    : [];
+
   const mergedRelated = prioritizeRelatedForCompose(
     dedupeRelatedMatchFields(
       pruneRedundantNumericRelated(
-        (relatedFields?.length ? relatedFields : relatedFromRtk ?? []).map((field) => ({
+        [
+          ...(relatedFields ?? []),
+          ...(relatedFromRtk ?? []),
+          ...fromParent,
+          ...fromDto,
+        ].map((field) => ({
           path: field.path,
           score: field.score ?? 0,
           role: field.role,
@@ -651,11 +920,29 @@ export const buildValueTrace = (input: {
       if (field.value !== undefined && seenValues.has(valueKey)) {
         continue;
       }
-      const apiPath =
-        field.value !== undefined
-          ? findPathForExactValue(apiEntry.data, field.value, leaf)
-          : null;
-      let path = apiPath;
+
+      let path: string | null = null;
+      // Sibling / DTO scans often already carry a real API path
+      if (field.path) {
+        const atField = getValueAtPath(apiEntry.data, field.path);
+        if (
+          atField !== undefined &&
+          (field.value === undefined ||
+            atField === field.value ||
+            String(atField) === String(field.value) ||
+            (typeof field.value === 'string' &&
+              /^\d{1,3}(,\d{3})+$/.test(field.value.trim()) &&
+              Number(field.value.replace(/,/g, '')) === atField) ||
+            (typeof field.value === 'string' &&
+              /^\d+$/.test(field.value.trim()) &&
+              Number(field.value) === atField))
+        ) {
+          path = field.path;
+        }
+      }
+      if (!path && field.value !== undefined) {
+        path = findPathForExactValue(apiEntry.data, field.value, leaf);
+      }
       if (!path && leaf) {
         const guessed = guessPathFromLeaf(apiEntry.data, leaf);
         if (guessed && field.value !== undefined) {
@@ -721,7 +1008,9 @@ export const buildValueTrace = (input: {
           ? relatedApiFields.map((item) => `${item.role}=${item.valuePreview}`).join(' · ')
           : screenLeafPreview,
       transform: argsPreview ? `args ${argsPreview}` : undefined,
-      endpointName: apiEntry?.endpointName ?? apiSource?.label?.split(' · ')[0]?.trim(),
+      endpointName: apiEntry
+        ? resolveApiEndpointDisplay(apiEntry)
+        : apiSource?.label?.split(' · ')[0]?.trim(),
       payloadJson:
         apiEntry?.originalArgs !== undefined
           ? prettyJson(apiEntry.originalArgs, 4000)
@@ -737,7 +1026,7 @@ export const buildValueTrace = (input: {
           : atPath !== undefined
             ? prettyJson(atPath, 4000)
             : undefined,
-      relatedFields: relatedApiFields.length > 1 ? relatedApiFields : undefined,
+      relatedFields: relatedApiFields.length > 0 ? relatedApiFields : undefined,
       pathConfidence: relatedApiFields.length > 1 ? 'exact' : pathConfidence,
     });
   }
@@ -861,7 +1150,7 @@ export const buildValueTrace = (input: {
 
   // Format transform: only when screen looks like a formatted version of the raw leaf
   // (not when a single date field was falsely paired with a full itinerary string)
-  // and NOT when UI is a multi-field compose ("인천 출발|3박5일" ≠ format of night=3)
+  // and NOT when UI is a multi-field compose ("CityA row|3n5d" ≠ format of night=3)
   {
     let rawLeaf: unknown = propValue;
     if (nestedPropPath && propValue && typeof propValue === 'object') {
