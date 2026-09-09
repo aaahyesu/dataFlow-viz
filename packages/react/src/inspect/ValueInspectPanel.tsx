@@ -1,8 +1,10 @@
 import { useMemo, useState, type CSSProperties } from 'react';
-import type { GraphSnapshot } from '@dataflow-viz/core';
+import { listRecentHttpCalls, type GraphSnapshot } from '@dataflow-viz/core';
 
 import { getFiberById } from '../fiber/fiber-registry';
 import { resolveFiberSourceLocation } from '../fiber/resolve-source';
+import { useDataflowViz } from '../provider/DataflowVizProvider';
+import { collectApiCacheEntries } from '../provenance/api-cache';
 import { resolveDomMatch, type ResolvedPropSource } from '../provenance/resolve';
 import {
   buildBackendShareText,
@@ -280,10 +282,12 @@ const SummaryCard = ({
   pickPreview,
   hops,
   shareText,
+  cacheDebug,
 }: {
   pickPreview: string;
   hops: ValueTraceHop[];
   shareText: string | null;
+  cacheDebug?: { http: number; queries: number; withData: number };
 }) => {
   const [copied, setCopied] = useState(false);
   const apiHop = hops.find((hop) => hop.kind === 'api');
@@ -385,7 +389,7 @@ const SummaryCard = ({
             클릭한 DOM 텍스트에 나타난 필드만 표시합니다. 컴포넌트 props/API 전체 덤프가 아닙니다
             {relatedCount >= 8 ? ' · related 최대 8개' : ''}.
           </div>
-          {apiHop.relatedFields && apiHop.relatedFields.length > 1 ? (
+          {apiHop.relatedFields && apiHop.relatedFields.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {apiHop.relatedFields.map((field) => (
                 <div key={field.fieldPath} style={{ ...mono, color: '#9cdcfe' }}>
@@ -408,8 +412,14 @@ const SummaryCard = ({
           )}
         </div>
       ) : (
-        <div style={{ ...sectionLabel, marginBottom: 14, opacity: 0.7 }}>
-          1. API 원천 — 아직 찾지 못함
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ ...sectionLabel, opacity: 0.7 }}>1. API 원천 — 아직 찾지 못함</div>
+          {cacheDebug ? (
+            <div style={{ fontSize: 11, color: '#6a7382', marginTop: 4 }}>
+              cache http={cacheDebug.http} · queries={cacheDebug.queries} · data=
+              {cacheDebug.withData}
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -456,12 +466,14 @@ export const ValueInspectPanel = ({
   onSelect,
 }: ValueInspectPanelProps) => {
   const [detailOpen, setDetailOpen] = useState(false);
+  const { getPinnedFiber } = useDataflowViz();
 
   const component = tree.byId.get(selectedId);
   const componentName = component?.name ?? tree.nameById.get(selectedId) ?? selectedId;
 
   const liveProps = getFiberById(selectedId)?.memoizedProps ?? null;
   const effectiveProps = liveProps ?? propsOverride ?? null;
+  const pinnedFiber = getPinnedFiber();
 
   const propMatch = useMemo(() => {
     if (matchedProp) {
@@ -508,8 +520,23 @@ export const ValueInspectPanel = ({
     if (!propMatch?.propName) {
       return null;
     }
-    return resolveDomMatch(propMatch, resolveId, snapshot, tree, pick.text);
-  }, [resolveId, snapshot, tree, pick.text, propMatch]);
+    return resolveDomMatch(
+      propMatch,
+      resolveId,
+      snapshot,
+      tree,
+      pick.text,
+      effectiveProps,
+      pinnedFiber,
+    );
+  }, [resolveId, snapshot, tree, pick.text, propMatch, effectiveProps, pinnedFiber]);
+
+  const cacheDebug = useMemo(() => {
+    const queries = collectApiCacheEntries(undefined, pinnedFiber ?? getFiberById(resolveId));
+    const http = listRecentHttpCalls().length;
+    const withData = queries.filter((entry) => entry.data != null).length;
+    return { http, queries: queries.length, withData };
+  }, [pinnedFiber, resolveId, resolvedProp]);
 
   const valueTrace = resolvedProp?.valueTrace ?? [];
   // Detail omits API hops — already shown in summary
@@ -543,6 +570,7 @@ export const ValueInspectPanel = ({
         pickPreview={pick.preview}
         hops={valueTrace}
         shareText={shareText}
+        cacheDebug={cacheDebug}
       />
 
       {!propMatch && (

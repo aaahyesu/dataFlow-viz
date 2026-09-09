@@ -889,9 +889,7 @@ export const DataflowOverlay = ({
             <ValueInspectPanel
               pick={inspectPick.dom}
               selectedId={selectedId}
-              propsOverride={
-                inspectPick.fiberId === selectedId ? inspectPick.props : undefined
-              }
+              propsOverride={inspectPick.props}
               snapshot={snapshot}
               tree={tree}
               onSelect={selectNode}

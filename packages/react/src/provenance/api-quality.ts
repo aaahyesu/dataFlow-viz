@@ -82,16 +82,24 @@ export const rankApiCacheEntry = (
   entry: RtkQueryEntry,
   score: number,
   quality?: string,
+  relatedFields?: RelatedFieldHit[],
+  needle?: string,
 ): number => {
   let rank = score;
-  const unnamedMutation = /^mutation_\d+$/i.test(entry.endpointName);
-  if (entry.reducerPath === 'tanstack-mutation' && !unnamedMutation) {
+  const unnamedMutation = /^mutation[_#]?\d+$/i.test(entry.endpointName);
+  const hookLike =
+    /^use[A-Z]/.test(entry.endpointName) || /\.use[A-Z]/.test(entry.endpointName);
+  const telemetryLike = /\/g\/collect/i.test(entry.endpointName) || /\/j\/collect/i.test(entry.endpointName);
+  if (entry.reducerPath === 'tanstack-mutation' && !unnamedMutation && !hookLike && !telemetryLike) {
     rank += 80;
   } else if (entry.reducerPath === 'tanstack') {
     rank += 40;
-  } else if (unnamedMutation) {
-    // Prefer named RTK/TQ caches over anonymous mutation_N when scores tie
-    rank -= 60;
+  } else if (entry.reducerPath === 'http-fetch') {
+    // Real wire responses — strong when text/DTO matches, else slightly below RTK store
+    rank += 25;
+  } else if (unnamedMutation || hookLike || telemetryLike) {
+    // Prefer named RTK/TQ caches over anonymous mutation_N / hook / telemetry labels
+    rank -= 120;
   }
   if (isDictionaryLikeApiData(entry.data)) {
     rank -= 220;
@@ -102,5 +110,22 @@ export const rankApiCacheEntry = (
   if (quality === 'token-overlap') {
     rank -= 80;
   }
+
+  // Prefer APIs whose several leaves cover a composed card string (vs one shared price field)
+  if (needle && needle.trim().length >= 2) {
+    const relatedCount = relatedFields?.length ?? 0;
+    const coverage = relatedFieldsCoverageRatio(needle, relatedFields);
+    rank += Math.round(coverage * 650);
+    rank += Math.min(relatedCount, 8) * 40;
+    if (
+    (isRichCompositeText(needle) || needle.length >= 40) &&
+    relatedCount < 2 &&
+    quality !== 'multi-field' &&
+    quality !== 'coverage'
+  ) {
+    rank -= 180;
+  }
+  }
+
   return rank;
 };

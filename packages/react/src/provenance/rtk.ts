@@ -33,8 +33,9 @@ const looksLikeApiSlice = (slice: unknown): slice is { queries: Record<string, u
   if (!isPlainObject(slice) || !isPlainObject(slice.queries)) {
     return false;
   }
-  const sample = Object.values(slice.queries).find((item) => item != null);
-  return isPlainObject(sample) && typeof sample.endpointName === 'string';
+  return Object.values(slice.queries).some(
+    (item) => isPlainObject(item) && typeof item.endpointName === 'string',
+  );
 };
 
 export const collectRtkQueries = (rootState: unknown): RtkQueryEntry[] => {
@@ -116,10 +117,277 @@ export const findReduxStore = (fiber: Fiber | null): ReduxLikeStore | null => {
     if (current.tag === ContextProvider) {
       const hit = tryStore(current.memoizedProps?.value);
       if (hit) {
+        rememberReduxStore(hit);
         return hit;
       }
     }
+    // React-Redux consumers keep the store on context._currentValue / _currentValue2
+    let cursor = current.dependencies?.firstContext ?? null;
+    let depGuard = 0;
+    while (cursor && depGuard < 24) {
+      depGuard += 1;
+      const ctx = cursor.context as {
+        _currentValue?: unknown;
+        _currentValue2?: unknown;
+      } | null;
+      const hit =
+        tryStore(ctx?._currentValue) ?? tryStore(ctx?._currentValue2);
+      if (hit) {
+        rememberReduxStore(hit);
+        return hit;
+      }
+      cursor = cursor.next as typeof cursor;
+    }
+
+    // useContext / useSelector may leave `{ store, subscription }` on a hook slot
+    let hook: { memoizedState?: unknown; next?: unknown } | null = current.memoizedState as
+      | { memoizedState?: unknown; next?: unknown }
+      | null;
+    let hookGuard = 0;
+    while (hook && hookGuard < 40) {
+      hookGuard += 1;
+      const hit = tryStore(hook.memoizedState);
+      if (hit) {
+        rememberReduxStore(hit);
+        return hit;
+      }
+      hook = (hook.next as typeof hook) ?? null;
+    }
+
     current = current.return;
+  }
+  return getRememberedReduxStore();
+};
+
+const REDUX_STORE_KEY = '__dataflowVizReduxStore__';
+
+export const rememberReduxStore = (store: ReduxLikeStore): void => {
+  (globalThis as typeof globalThis & { [REDUX_STORE_KEY]?: ReduxLikeStore })[REDUX_STORE_KEY] =
+    store;
+};
+
+export const getRememberedReduxStore = (): ReduxLikeStore | null => {
+  const store = (globalThis as typeof globalThis & { [REDUX_STORE_KEY]?: ReduxLikeStore })[
+    REDUX_STORE_KEY
+  ];
+  if (
+    store &&
+    typeof store.getState === 'function' &&
+    typeof store.dispatch === 'function'
+  ) {
+    return store;
+  }
+  return null;
+};
+
+/**
+ * Walk fiber → root and collect API-shaped payloads still held in hooks.
+ * RTK useQuery often leaves `{ status, data }` or even the response body
+ * `{ result: [...] }` on memoizedState without `endpointName`.
+ */
+export const collectAncestorHookEntries = (fiber: Fiber | null): RtkQueryEntry[] => {
+  const entries: RtkQueryEntry[] = [];
+  const seen = new Set<string>();
+  let current = fiber;
+  let depth = 0;
+
+  const push = (endpointName: string, data: unknown, status?: string, originalArgs?: unknown) => {
+    if (data == null || !endpointName) {
+      return;
+    }
+    const key = `${endpointName}:${depth}:${entries.length}`;
+    if (seen.has(`${endpointName}:${depth}`)) {
+      return;
+    }
+    seen.add(`${endpointName}:${depth}`);
+    entries.push({
+      reducerPath: 'fiber-hook',
+      cacheKey: `fiber_hook_${endpointName}_${depth}_${key.length}`,
+      endpointName,
+      status,
+      data,
+      originalArgs,
+    });
+  };
+
+  const looksLikeApiPayload = (value: unknown): boolean => {
+    if (!isPlainObject(value)) {
+      return false;
+    }
+    if (Array.isArray(value.result) && value.result.length > 0) {
+      return true;
+    }
+    if (Array.isArray(value.data) && value.data.length > 0) {
+      return true;
+    }
+    // RTK / MethodResult: `{ data: { result: [...] } }`
+    if (
+      isPlainObject(value.data) &&
+      Array.isArray((value.data as { result?: unknown }).result) &&
+      ((value.data as { result: unknown[] }).result.length > 0)
+    ) {
+      return true;
+    }
+    if (Array.isArray(value.items) && value.items.length > 0) {
+      return true;
+    }
+    return false;
+  };
+
+  const guessEndpoint = (hookTypes: string[], depthIndex: number, hookIndex: number): string => {
+    const fromType = hookTypes
+      .map((item) => hookTypeToEndpointName(item))
+      .find(
+        (name): name is string =>
+          !!name && /get|list|query|search|fetch|detail|coupon|package|product/i.test(name),
+      );
+    return fromType ?? `anonymousQuery_${depthIndex}_${hookIndex}`;
+  };
+
+  while (current && depth < 56) {
+    const hooks = collectRtkHookResults(current);
+    for (const hook of hooks) {
+      push(hook.endpointName, hook.data, hook.status, hook.originalArgs);
+    }
+
+    let hook: { memoizedState?: unknown; next?: unknown } | null = current.memoizedState as
+      | { memoizedState?: unknown; next?: unknown }
+      | null;
+    let hookGuard = 0;
+    const hookTypes = current._debugHookTypes ?? [];
+    while (hook && hookGuard < 250) {
+      hookGuard += 1;
+      const state = hook.memoizedState;
+
+      // useMemo / useSyncExternalStore may store the query result object directly
+      if (looksLikeApiPayload(state)) {
+        push(guessEndpoint(hookTypes, depth, hookGuard), state);
+      }
+
+      if (isPlainObject(state)) {
+        // Classic `{ data, status, endpointName? }`
+        if (state.data != null && looksLikeApiPayload(state.data)) {
+          const endpoint =
+            typeof state.endpointName === 'string'
+              ? state.endpointName
+              : guessEndpoint(hookTypes, depth, hookGuard);
+          push(
+            endpoint,
+            state.data,
+            typeof state.status === 'string' ? state.status : undefined,
+            state.originalArgs,
+          );
+        }
+        // Some builds nest currentData / fulfilled
+        if (state.currentData != null && looksLikeApiPayload(state.currentData)) {
+          push(guessEndpoint(hookTypes, depth, hookGuard), state.currentData);
+        }
+      }
+
+      // useRef({ current: queryResult })
+      if (
+        isPlainObject(state) &&
+        'current' in state &&
+        looksLikeApiPayload((state as { current?: unknown }).current)
+      ) {
+        push(guessEndpoint(hookTypes, depth, hookGuard), (state as { current: unknown }).current);
+      }
+
+      hook = (hook.next as typeof hook) ?? null;
+    }
+
+    current = current.return;
+    depth += 1;
+  }
+
+  return entries;
+};
+
+/** BFS from React roots looking for a Redux Provider / store context. */
+export const findReduxStoreFromRoots = (): ReduxLikeStore | null => {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+
+  const tryStore = (candidate: unknown): ReduxLikeStore | null => {
+    if (!candidate || typeof candidate !== 'object') {
+      return null;
+    }
+    const direct = candidate as Partial<ReduxLikeStore>;
+    if (
+      typeof direct.getState === 'function' &&
+      typeof direct.dispatch === 'function' &&
+      typeof direct.subscribe === 'function'
+    ) {
+      return direct as ReduxLikeStore;
+    }
+    if (isPlainObject(candidate) && 'store' in candidate) {
+      return tryStore((candidate as { store?: unknown }).store);
+    }
+    return null;
+  };
+
+  const nodes = [
+    document.getElementById('__next'),
+    document.getElementById('root'),
+    document.body,
+  ].filter((node): node is HTMLElement => !!node);
+
+  for (const node of nodes) {
+    const record = node as HTMLElement & Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!key.startsWith('__reactFiber') && !key.startsWith('__reactContainer')) {
+        continue;
+      }
+      let fiber = record[key] as Fiber | null;
+      if (fiber && typeof fiber === 'object' && 'current' in fiber) {
+        fiber = (fiber as { current?: Fiber }).current ?? fiber;
+      }
+      if (!fiber) {
+        continue;
+      }
+      let root: Fiber | null = fiber;
+      let up = 0;
+      while (root?.return && up < 100) {
+        root = root.return;
+        up += 1;
+      }
+      const queue: Fiber[] = root ? [root] : [fiber];
+      const seen = new Set<Fiber>();
+      let steps = 0;
+      while (queue.length > 0 && steps < 2500) {
+        steps += 1;
+        const current = queue.shift()!;
+        if (seen.has(current)) {
+          continue;
+        }
+        seen.add(current);
+
+        if (current.tag === ContextProvider) {
+          const hit = tryStore(current.memoizedProps?.value);
+          if (hit) {
+            return hit;
+          }
+        }
+        let cursor = current.dependencies?.firstContext ?? null;
+        let depGuard = 0;
+        while (cursor && depGuard < 16) {
+          depGuard += 1;
+          const hit = tryStore(cursor.context?._currentValue);
+          if (hit) {
+            return hit;
+          }
+          cursor = cursor.next as typeof cursor;
+        }
+
+        if (current.child) {
+          queue.push(current.child);
+        }
+        if (current.sibling) {
+          queue.push(current.sibling);
+        }
+      }
+    }
   }
   return null;
 };
@@ -400,8 +668,25 @@ export const matchValueToRtkQueries = (
     return best;
   }
 
-  // Name heuristic — last resort when copy/sort broke refs
-  const named = queries.filter((entry) => endpointMatchesPropName(entry.endpointName, propName));
+  // Mapped DTO (copy/sort) — match by identifying fields, not reference
+  if (isPlainObject(value) && !Array.isArray(value)) {
+    const byFields = matchDtoFieldsToRtkQueries(value, queries);
+    if (byFields) {
+      return byFields;
+    }
+  }
+
+  // Name heuristic — only entries that still have payload data.
+  // Prefer list/get over download/mutation when prop is a short token like "coupon".
+  const named = queries
+    .filter(
+      (entry) =>
+        entry.data != null && endpointMatchesPropName(entry.endpointName, propName),
+    )
+    .sort(
+      (left, right) =>
+        scoreEndpointForDtoProp(right.endpointName) - scoreEndpointForDtoProp(left.endpointName),
+    );
   if (named.length === 1) {
     return { entry: named[0]!, confidence: 'heuristic' };
   }
@@ -414,11 +699,152 @@ export const matchValueToRtkQueries = (
     }
     return { entry: named[0]!, confidence: 'heuristic' };
   }
+  if (named.length > 1 && isPlainObject(value)) {
+    // Object prop + ambiguous name match is too weak (coupon → DownloadCoupon)
+    return null;
+  }
   if (named.length > 1) {
     return { entry: named[0]!, confidence: 'heuristic' };
   }
 
   return null;
+};
+
+const pickDtoString = (dto: Record<string, unknown>, keys: string[]): string | null => {
+  for (const key of keys) {
+    const value = dto[key];
+    if (typeof value === 'string' && value.trim().length >= 2) {
+      return value.trim();
+    }
+  }
+  return null;
+};
+
+const scoreEndpointForDtoProp = (endpointName: string): number => {
+  let score = 0;
+  if (/list|get|query|fetch|search|detail/i.test(endpointName)) {
+    score += 30;
+  }
+  if (/download|post|put|patch|delete|mutation|create|update|issue/i.test(endpointName)) {
+    score -= 40;
+  }
+  return score;
+};
+
+/**
+ * Match a mapped UI DTO (e.g. coupon card) to an API cache row by shared fields
+ * when reference equality was broken by map/filter/useMemo.
+ */
+export const matchDtoFieldsToRtkQueries = (
+  dto: Record<string, unknown>,
+  queries: RtkQueryEntry[],
+): RtkValueMatch | null => {
+  const title = pickDtoString(dto, ['title', 'couponName', 'name', 'label', 'productName']);
+  const code = pickDtoString(dto, ['couponCode', 'code', 'sku', 'productCode']);
+  const productNo = typeof dto.productNo === 'number' ? dto.productNo : null;
+  const discountPriceRaw =
+    typeof dto.discountPrice === 'string'
+      ? dto.discountPrice.replace(/,/g, '')
+      : typeof dto.discountPrice === 'number'
+        ? String(dto.discountPrice)
+        : null;
+
+  if (!title && !code && productNo == null && !discountPriceRaw) {
+    return null;
+  }
+
+  let best: { entry: RtkQueryEntry; path: string; score: number } | null = null;
+
+  const consider = (entry: RtkQueryEntry, path: string, record: Record<string, unknown>) => {
+    let score = 0;
+    const recordTitle =
+      (typeof record.couponName === 'string' && record.couponName.trim()) ||
+      (typeof record.title === 'string' && record.title.trim()) ||
+      (typeof record.name === 'string' && record.name.trim()) ||
+      (typeof record.productName === 'string' && record.productName.trim()) ||
+      '';
+    if (title && recordTitle) {
+      if (recordTitle === title) {
+        score += 120;
+      } else if (
+        title.length >= 8 &&
+        (recordTitle.includes(title) || title.includes(recordTitle))
+      ) {
+        score += 110;
+      } else if (title.length >= 12 && recordTitle.length >= 12) {
+        // Shared distinctive head (ignore trailing marketing suffixes)
+        const headLen = Math.min(16, title.length, recordTitle.length);
+        if (title.slice(0, headLen) === recordTitle.slice(0, headLen)) {
+          score += 100;
+        }
+      }
+    }
+    if (
+      code &&
+      (record.couponCode === code || record.code === code || record.sku === code)
+    ) {
+      score += 100;
+    }
+    if (productNo != null && record.productNo === productNo) {
+      score += 35;
+    }
+    if (discountPriceRaw) {
+      const amount =
+        typeof record.discountAmount === 'number'
+          ? record.discountAmount
+          : typeof record.discountPrice === 'number'
+            ? record.discountPrice
+            : null;
+      if (amount != null && String(amount) === discountPriceRaw) {
+        score += 55;
+      }
+    }
+    // title+discount or code alone is enough; discount alone is too weak
+    if (score < 100) {
+      return;
+    }
+    if (!best || score > best.score) {
+      best = { entry, path, score };
+    }
+  };
+
+  const walk = (entry: RtkQueryEntry, value: unknown, path: string, depth: number) => {
+    if (depth > 8 || value == null) {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let index = 0; index < Math.min(value.length, 80); index += 1) {
+        walk(entry, value[index], path ? `${path}[${index}]` : `[${index}]`, depth + 1);
+      }
+      return;
+    }
+    if (!isPlainObject(value)) {
+      return;
+    }
+    consider(entry, path, value);
+    for (const [key, child] of Object.entries(value)) {
+      if (child && typeof child === 'object') {
+        walk(entry, child, path ? `${path}.${key}` : key, depth + 1);
+      }
+    }
+  };
+
+  for (const entry of queries) {
+    if (entry.data == null) {
+      continue;
+    }
+    walk(entry, entry.data, '', 0);
+  }
+
+  const winner = best as { entry: RtkQueryEntry; path: string; score: number } | null;
+  if (!winner) {
+    return null;
+  }
+  return {
+    entry: winner.entry,
+    pathInData: winner.path || undefined,
+    confidence: 'overlap',
+  };
 };
 
 export { findEntryByEndpointName, endpointMatchesPropName };

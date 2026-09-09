@@ -47,9 +47,14 @@ export {
 export {
   clearHttpCallRegistry,
   findHttpCallForMutation,
+  findHttpPathForQuery,
   formatHttpCallEndpoint,
+  getMutationHttpPath,
+  isNoiseHttpUrl,
+  isWeakApiEndpointLabel,
   listRecentHttpCalls,
   mutationBodyCandidates,
   registerHttpCall,
+  rememberMutationHttpPath,
 } from './http-call-registry';
 export type { RecentHttpCall } from './http-call-registry';

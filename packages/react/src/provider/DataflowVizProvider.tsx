@@ -42,6 +42,7 @@ type DataflowVizContextValue = {
   store: GraphStore;
   enabled: boolean;
   pinFiber: (fiber: Fiber | null) => void;
+  getPinnedFiber: () => Fiber | null;
 };
 
 const DataflowVizContext = createContext<DataflowVizContextValue | null>(null);
@@ -77,6 +78,8 @@ export const DataflowVizProvider = ({
   const pinFiber = useCallback((fiber: Fiber | null) => {
     pinnedFiberRef.current = fiber;
   }, []);
+
+  const getPinnedFiber = useCallback(() => pinnedFiberRef.current, []);
 
   useEffect(() => {
     setPortalReady(true);
@@ -167,8 +170,9 @@ export const DataflowVizProvider = ({
       store,
       enabled,
       pinFiber,
+      getPinnedFiber,
     }),
-    [store, enabled, pinFiber],
+    [store, enabled, pinFiber, getPinnedFiber],
   );
 
   if (!enabled) {

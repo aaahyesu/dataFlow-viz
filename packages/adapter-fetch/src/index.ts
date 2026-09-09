@@ -1,8 +1,11 @@
 import {
+  isNoiseHttpUrl,
   registerHttpCall,
   type AdapterApi,
   type DataflowAdapter,
 } from '@dataflow-viz/core';
+
+import { ensureXhrCapture } from './xhr';
 
 export type FetchAdapterOptions = {
   /** Only track URLs matching at least one pattern (string includes or RegExp) */
@@ -13,6 +16,8 @@ export type FetchAdapterOptions = {
   retainMs?: number;
   id?: string;
 };
+
+export { ensureXhrCapture } from './xhr';
 
 const matches = (url: string, patterns: Array<string | RegExp> = []): boolean => {
   if (patterns.length === 0) {
@@ -36,7 +41,14 @@ const toUrl = (input: RequestInfo | URL): string => {
   return input.url;
 };
 
-const extractRequestBody = (input: RequestInfo | URL, init?: RequestInit): string | undefined => {
+/**
+ * openapi-fetch calls `fetch(request)` with a Request (body on the Request, not init).
+ * Clone before reading so the real fetch still has an unread body.
+ */
+const extractRequestBody = async (
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<string | undefined> => {
   const raw = init?.body;
   if (typeof raw === 'string') {
     return raw;
@@ -44,16 +56,36 @@ const extractRequestBody = (input: RequestInfo | URL, init?: RequestInit): strin
   if (typeof URLSearchParams !== 'undefined' && raw instanceof URLSearchParams) {
     return raw.toString();
   }
-  void input;
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    try {
+      const contentType = input.headers.get('content-type') ?? '';
+      if (
+        contentType.includes('application/json') ||
+        contentType.includes('text/') ||
+        contentType === ''
+      ) {
+        const text = await input.clone().text();
+        return text.length > 0 ? text : undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
   return undefined;
 };
 
 let fetchSeq = 0;
 
+// Patch XHR early on import (axios default adapter uses XMLHttpRequest).
+if (typeof globalThis !== 'undefined') {
+  ensureXhrCapture();
+}
+
 /**
  * Patches `window.fetch` and registers in-flight / recent requests as source nodes.
  * Completed calls are recorded in the core HTTP registry (url + body + response)
  * so unnamed TanStack mutations resolve to a real API path without host changes.
+ * Axios-style XHR traffic is captured via `ensureXhrCapture`.
  */
 export const fetchAdapter = (options: FetchAdapterOptions = {}): DataflowAdapter => {
   const id = options.id ?? 'fetch';
@@ -62,6 +94,8 @@ export const fetchAdapter = (options: FetchAdapterOptions = {}): DataflowAdapter
   return {
     id,
     start: (api: AdapterApi) => {
+      ensureXhrCapture();
+
       if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
         return () => {};
       }
@@ -74,7 +108,7 @@ export const fetchAdapter = (options: FetchAdapterOptions = {}): DataflowAdapter
         if (options.include && options.include.length > 0 && !matches(url, options.include)) {
           return originalFetch(input, init);
         }
-        if (matches(url, options.exclude)) {
+        if (matches(url, options.exclude) || isNoiseHttpUrl(url)) {
           return originalFetch(input, init);
         }
 
@@ -82,7 +116,7 @@ export const fetchAdapter = (options: FetchAdapterOptions = {}): DataflowAdapter
         const sourceId = `fetch_${fetchSeq}`;
         const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
         const label = `${method} ${url}`;
-        const body = extractRequestBody(input, init);
+        const body = await extractRequestBody(input, init);
 
         api.upsertSource({
           id: sourceId,

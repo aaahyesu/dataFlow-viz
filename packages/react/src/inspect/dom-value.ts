@@ -419,10 +419,7 @@ const matchInApiCaches = (
   ownerId: string,
   ownerFiber?: Fiber | null,
 ): DomPropMatch | null => {
-  const queries = collectApiCacheEntries();
-  if (queries.length === 0) {
-    return null;
-  }
+  const queries = collectApiCacheEntries(undefined, ownerFiber);
   let best: DomPropMatch | null = null;
   const ownerName = ownerFiber ? getDisplayName(ownerFiber) : ownerId;
 
