@@ -28,12 +28,33 @@ export const createHelloMessage = (): DataflowProtocolMessage => ({
   protocolVersion: DATAFLOW_PROTOCOL_VERSION,
 });
 
+/**
+ * Strip non-structured-cloneable values (functions, DOM nodes, etc.) so
+ * `window.postMessage` / extension bridges never throw DataCloneError.
+ */
+export const toTransferableSnapshot = (snapshot: GraphSnapshot): GraphSnapshot => {
+  try {
+    return structuredClone(snapshot);
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(snapshot)) as GraphSnapshot;
+    } catch {
+      return {
+        version: 1,
+        updatedAt: snapshot.updatedAt,
+        nodes: [],
+        edges: [],
+      };
+    }
+  }
+};
+
 export const createSnapshotMessage = (
   payload: GraphSnapshot,
 ): DataflowProtocolMessage => ({
   channel: DATAFLOW_PROTOCOL_CHANNEL,
   type: 'snapshot',
-  payload,
+  payload: toTransferableSnapshot(payload),
 });
 
 export const attachWindowBridge = (bridge: DataflowBridge): void => {

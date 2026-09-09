@@ -231,18 +231,38 @@ export class GraphStore {
   ): void {
     const layer = node.layer ?? this.defaultLayer;
     const existing = this.nodes.get(node.id);
+    const sanitizeMeta = (
+      meta: SourceNode['meta'] | undefined,
+    ): SourceNode['meta'] | undefined => {
+      if (!meta) {
+        return undefined;
+      }
+      const out: NonNullable<SourceNode['meta']> = {};
+      for (const [key, value] of Object.entries(meta)) {
+        const valueType = typeof value;
+        if (
+          value === null ||
+          valueType === 'string' ||
+          valueType === 'number' ||
+          valueType === 'boolean'
+        ) {
+          out[key] = value as string | number | boolean | null;
+        }
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
     const next: SourceNode = {
       type: 'source',
       id: node.id,
       kind: node.kind,
-      label: node.label,
+      label: typeof node.label === 'string' ? node.label : String(node.label),
       layer,
       status: node.status,
       updatedAt: node.updatedAt ?? Date.now(),
-      meta: node.meta,
+      meta: sanitizeMeta(node.meta),
     };
     if (existing?.type === 'source') {
-      next.meta = { ...existing.meta, ...node.meta };
+      next.meta = sanitizeMeta({ ...existing.meta, ...node.meta });
       next.status = node.status ?? existing.status;
     }
     this.nodes.set(node.id, next);
@@ -308,7 +328,11 @@ export class GraphStore {
       this.notifyScheduled = false;
       const snapshot = this.rebuildSnapshot();
       for (const listener of this.listeners) {
-        listener(snapshot);
+        try {
+          listener(snapshot);
+        } catch (error) {
+          console.warn('[dataflow-viz] graph listener failed', error);
+        }
       }
     });
   }

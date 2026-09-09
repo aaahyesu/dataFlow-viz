@@ -35,6 +35,7 @@ export {
   createSnapshotMessage,
   detachWindowBridge,
   isDataflowProtocolMessage,
+  toTransferableSnapshot,
 } from './protocol';
 export type { DataflowBridge } from './protocol';
 

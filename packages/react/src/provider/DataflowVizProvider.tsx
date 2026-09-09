@@ -113,7 +113,11 @@ export const DataflowVizProvider = ({
         return;
       }
       if (data.type === 'subscribe') {
-        window.postMessage(createSnapshotMessage(store.getSnapshot()), '*');
+        try {
+          window.postMessage(createSnapshotMessage(store.getSnapshot()), '*');
+        } catch (error) {
+          console.warn('[dataflow-viz] snapshot postMessage failed', error);
+        }
       }
       if (data.type === 'select-node') {
         setOverlayOpen(true);
@@ -150,7 +154,11 @@ export const DataflowVizProvider = ({
     const initial = window.setTimeout(pushTree, 300);
 
     const unsubscribe = store.subscribe((snapshot: GraphSnapshot) => {
-      window.postMessage(createSnapshotMessage(snapshot), '*');
+      try {
+        window.postMessage(createSnapshotMessage(snapshot), '*');
+      } catch (error) {
+        console.warn('[dataflow-viz] snapshot postMessage failed', error);
+      }
     });
 
     return () => {
