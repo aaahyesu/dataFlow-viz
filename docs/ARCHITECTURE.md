@@ -210,7 +210,7 @@ flowchart TD
   ApiWeak -->|hit| Done
   ApiWeak -->|miss| Ctx["5. app-data context only strict"]
   Ctx -->|hit| Done
-  Ctx -->|miss| Fail["no match — never GNB fallback"]
+  Ctx -->|miss| Fail["no match — never layout fallback"]
 ```
 
 ### 서브 규칙
@@ -223,7 +223,7 @@ flowchart LR
   Dom --> Rich["rich composite: weaken date / small-int alone"]
   Seg --> Multi
   Multi --> Coverage["coverage ≥ ~35% of needle"]
-  Multi --> SiteReject["reject site-config / GNB paths"]
+  Multi --> SiteReject["reject site-config / layout paths"]
   Coverage --> Dedupe["value / path dedupe"]
   SiteReject --> Dedupe
   Rich --> ApiHop["API hop: cache re-search + relatedFields"]
@@ -238,8 +238,9 @@ flowchart LR
 | array join | `string[]` 를 `', '` 등으로 이어 붙인 UI 문자열 재구성 매칭 |
 | UI segments | `\|` 로 이어진 행은 세그먼트 단위로 기여도 판정 |
 | multi-field + coverage | leaf ≥2가 UI에 등장해도, 기여 문자열 합이 needle의 ~35% 미만이면 기각 (tiny id 오탐 차단) |
-| site-config reject | `serverRenderedNav` / `siteNo` / `gnbCategory*` 등은 rich product 텍스트에 매칭 금지 |
-| pick owner | **가까운 렌더 컴포넌트**. `ContextProvider` / `*Provider` / `SiteHeader*` / `MyApp` / `Fiber(n)` 은 owner 제외 |
+| site-config reject | `nav*` / `menu*` / `header*` / `footer*` / `breadcrumb*` / `layout*` / `siteConfig` segment 와 `matching.layoutFieldPatterns`(호스트 지정)는 rich product 텍스트에 매칭 금지 |
+| pick owner | **가까운 렌더 컴포넌트**. `ContextProvider` / `*Provider` / `SiteHeader*` / `GlobalNav*` / `MyApp` / `Fiber(n)` / `matching.layoutComponentPatterns` 는 owner 제외 |
+| host names | 호스트 고유 레이아웃 필드·컴포넌트 이름은 라이브러리에 하드코딩하지 않고 `<DataflowVizProvider matching={…}>` 로 받음 (`provenance/matching-config.ts`) |
 | no Fiber/DOM walk | `Element` / `__reactFiber` / `pendingProps` 등 런타임 그래프는 출처 path로 쓰지 않음 |
 | huge-array penalty | vocabulary성 거대 배열의 token-overlap으로 API path 승격 금지 (`isDictionaryLikeApiData` + `filterApiCacheDomHit`) |
 | mutation cache | `useMutation` 결과도 query cache와 동등하게 `collectApiCacheEntries`에 포함 (성공 `state.data`) |
@@ -299,7 +300,7 @@ flowchart LR
 - Turbo monorepo **호스트**의 `pnpm-workspace.yaml`에 `../dataflow-viz`를 넣지 말 것 (repo 밖 workspace → Discovery failed)
 - 대신 호스트 패키지 dependency에 `link:../../../../dataflow-viz/packages/...`
 - `enabled={isDev}` 로 DEV만 활성화
-- **TanStack을 쓰는 호스트는 `tanstackAdapter({ queryClient })` 필수** — 없으면 API 1순위 walk가 비어 GNB 등으로 새기 쉬움
+- **TanStack을 쓰는 호스트는 `tanstackAdapter({ queryClient })` 필수** — 없으면 API 1순위 walk가 비어 레이아웃 Context 등으로 새기 쉬움
 
 ## 8. Dogfood 예시 — 패키지 검색 카드 (호스트 앱)
 
@@ -337,7 +338,7 @@ ProductDetailContext · dataDetail.{…}
 ProductCard
 ```
 
-**나오면 안 되는 것:** `SiteHeaderProvider`, `serverRenderedNav`, `siteNo`, `withRedux(MyApp)`.
+**나오면 안 되는 것:** `SiteHeaderProvider`, `layout.*`, `siteId`, `withRedux(MyApp)`.
 
 ### MO 검색 카드 — mutation + hook state (검증 예시)
 

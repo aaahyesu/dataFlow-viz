@@ -5,35 +5,47 @@ pick / 값 추적에서 자주 나는 **이슈 → 원인 → 수정 방향**.
 
 ---
 
-## 1. 상품 카드 pick → GNB / `siteNo` / `serverRenderedNav`
+## 1. 상품 카드 pick → 레이아웃 / site-config (`layout.*` / `siteId`)
 
 ### 증상
 
 ```text
 데이터: SiteHeaderProvider
-매칭 prop · serverRenderedNav.result[0].subCategories[5].siteNo = 2
+매칭 prop · layout.navItems[5].siteId = 2
 ```
 
-긴 상품 제목·해시태그 UI를 클릭했는데 레이아웃/GNB 설정이 출처로 나옴.
+긴 상품 제목·해시태그 UI를 클릭했는데 레이아웃/내비게이션 설정이 출처로 나옴.
 
 ### 원인
 
 1. 호스트 API가 **TanStack Query**인데 값 추적이 **RTK cache만** 검색 → API miss  
-2. fallback으로 App 루트 props(`serverRenderedNav`) / GNB context를 walk  
-3. multi-field가 `프리미엄` + `siteNo=2` 같은 **짧은 조각**만으로 긴 needle을 주장
+2. fallback으로 App 루트 props(`layout`) / 헤더 context를 walk  
+3. multi-field가 짧은 라벨 + `siteId=2` 같은 **짧은 조각**만으로 긴 needle을 주장
 
 ### 수정 방향
 
 - `tanstackAdapter({ queryClient })`로 QueryClient를 `registerQueryClient` 등록  
 - `collectApiCacheEntries` = RTK ∪ TanStack data walk (API 1순위)  
 - `isSiteConfigFieldPath` / `isWeakSiteConfigDomMatch` + **coverage ≥ ~35%** 게이트  
-- owner에서 `SiteHeader*` / `MyApp` / `*Provider` / `ContextProvider` 제외
+- owner에서 `SiteHeader*` / `GlobalNav*` / `MyApp` / `*Provider` / `ContextProvider` 제외
+- 라이브러리 기본 규칙은 **일반 레이아웃 어휘만** 가진다: `nav` / `menu` / `header` / `footer` / `breadcrumb` / `layout` / `siteConfig` 로 시작하는 path segment, `nav·header·menu…Category`.  
+  호스트 고유 필드·컴포넌트 이름은 라이브러리에 넣지 않고 Provider 설정으로 받는다:
+
+```tsx
+<DataflowVizProvider
+  matching={{
+    layoutFieldPatterns: [/^serverLayout/, /^siteId$/],   // 호스트 레이아웃 데이터 path / segment
+    layoutComponentPatterns: [/^AppHeader/],               // 호스트 레이아웃 셸 컴포넌트
+  }}
+>
+```
 
 ### 확인
 
 - [ ] Provider에 `tanstackAdapter`가 붙어 있는가  
 - [ ] dataflow-viz `pnpm build` 후 호스트가 새 `dist`를 쓰는가  
 - [ ] 기대 출력에 `catalog/search`(또는 해당 queryKey) API hop이 있는가  
+- [ ] 레이아웃 데이터 이름이 기본 어휘와 다르면 `matching.layoutFieldPatterns` / `layoutComponentPatterns`를 넘겼는가
 
 ### 관련 파일
 
@@ -43,6 +55,7 @@ pick / 값 추적에서 자주 나는 **이슈 → 원인 → 수정 방향**.
 - `packages/react/src/provenance/tanstack.ts`
 - `packages/react/src/inspect/dom-value.ts`
 - `packages/react/src/provenance/text-match.ts`
+- `packages/react/src/provenance/matching-config.ts`
 
 ---
 
@@ -411,6 +424,6 @@ wrapper가 `position: fixed` + flex인데, 각 버튼 `fabStyle`에도 `position
 2. owner ≈ `ProductCard`  
 3. API hop ≈ TanStack `catalog/search` + `result[N].title|descriptions|tags`  
 4. Context hop ≈ `ProductDetailContext` / `dataDetail.*`  
-5. GNB / `serverRenderedNav` / `siteNo` **없음**
+5. 헤더 / `layout.*` / `siteId` **없음**
 
 설계 기대 출력 전문: [ARCHITECTURE.md §8](./ARCHITECTURE.md)

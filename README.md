@@ -105,6 +105,19 @@ export function App() {
 
 **Important:** apps using TanStack Query must pass `tanstackAdapter({ queryClient })` with the **same** `QueryClient` the app uses. Otherwise pick cannot walk API response data and falls back to layout Context / props.
 
+### App-specific layout names (optional)
+
+Pick never treats layout / site-config data as the source of product text. Out of the box it knows only generic names (`nav*`, `menu*`, `header*`, `footer*`, `breadcrumb*`, `layout*`, `siteConfig`). If your app's layout data or shell components use other names, pass them in:
+
+```tsx
+<DataflowVizProvider
+  matching={{
+    layoutFieldPatterns: [/^serverLayout/, /^siteId$/], // matched against the full path and each segment
+    layoutComponentPatterns: [/^AppHeader/],             // never chosen as the pick owner
+  }}
+>
+```
+
 ### Overlay controls
 
 | Action | How |

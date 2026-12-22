@@ -24,6 +24,7 @@ import {
 import { materializeFiberFocus } from '../fiber/from-dom';
 import type { Fiber } from '../fiber/types';
 import { captureFiberTree, type SnapshotOptions } from '../fiber/snapshot';
+import { configureMatching, resetMatching, type MatchingOptions } from '../provenance/matching-config';
 import { syncRtkFromFibers } from '../provenance/rtk-sync';
 import { DataflowOverlay } from '../overlay/DataflowOverlay';
 
@@ -36,7 +37,12 @@ export type DataflowVizProviderProps = {
   showOverlay?: boolean;
   storeOptions?: GraphStoreOptions;
   snapshotOptions?: SnapshotOptions;
+  /** App-specific layout field / component names to exclude from pick matching. */
+  matching?: MatchingOptions;
 };
+
+const patternsKey = (patterns?: RegExp[]): string =>
+  (patterns ?? []).map((pattern) => `${pattern.source}/${pattern.flags}`).join('|');
 
 type DataflowVizContextValue = {
   store: GraphStore;
@@ -65,6 +71,7 @@ export const DataflowVizProvider = ({
   showOverlay = true,
   storeOptions,
   snapshotOptions,
+  matching,
 }: DataflowVizProviderProps) => {
   const store = useMemo(() => new GraphStore(storeOptions), []);
   const adaptersKey = adapters.map((adapter) => adapter.id).join('|');
@@ -84,6 +91,15 @@ export const DataflowVizProvider = ({
   useEffect(() => {
     setPortalReady(true);
   }, []);
+
+  // Inline RegExp arrays get new identities every render; key on their sources instead.
+  const matchingRef = useRef(matching);
+  matchingRef.current = matching;
+  const matchingKey = `${patternsKey(matching?.layoutFieldPatterns)}#${patternsKey(matching?.layoutComponentPatterns)}`;
+  useEffect(() => {
+    configureMatching(matchingRef.current);
+    return () => resetMatching();
+  }, [matchingKey]);
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {

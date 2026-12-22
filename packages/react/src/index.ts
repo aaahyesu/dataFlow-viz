@@ -1,5 +1,6 @@
 export { DataflowVizProvider, useDataflowViz } from './provider/DataflowVizProvider';
 export type { DataflowVizProviderProps } from './provider/DataflowVizProvider';
+export type { MatchingOptions } from './provenance/matching-config';
 
 export { DataflowOverlay } from './overlay/DataflowOverlay';
 export type { DataflowOverlayProps } from './overlay/DataflowOverlay';

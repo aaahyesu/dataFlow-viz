@@ -6,6 +6,7 @@ import type {
   SourceNode,
 } from '@dataflow-viz/core';
 
+import { matchesLayoutComponentOption } from '../provenance/matching-config';
 import { resolvePropSources, type ResolvedPropSource } from '../provenance/resolve';
 
 export type FlowHop =
@@ -91,8 +92,10 @@ export const isFrameworkContextName = (name: string): boolean => {
   if (!value || value === 'Context') {
     return true;
   }
-  return /^(Router|ReactRedux|Redux|Motion|ConfigProvider|Theme|HeadManager|Pathname|PathParams|SearchParams|Navigation|AppRouter|Intl|I18n|QueryClient|Hydration|Presence|LayoutRouter|TemplateContext|GlobalLayout|ImageConfig|Html|Head|StyleRegistry|Antd|CssVars|Emotion|Styled|Portal|IdContext|DisabledContext|SizeContext|FormProvider|FieldContext|MenuContext|TabsContext|Dropdown|Tooltip|Popover|Modal|Drawer|Spin|Alert|Notification|Message|AppContext|AppInsights|Floating|Dialog|PopUp|Auth(?!User)|Gnb\w*|GoogleAnalytics|DataCollection|SearchHistory|SideEffect|NoSSR)/i.test(
-    value,
+  return (
+    /^(Router|ReactRedux|Redux|Motion|ConfigProvider|Theme|HeadManager|Pathname|PathParams|SearchParams|Navigation|AppRouter|Intl|I18n|QueryClient|Hydration|Presence|LayoutRouter|TemplateContext|GlobalLayout|ImageConfig|Html|Head|StyleRegistry|Antd|CssVars|Emotion|Styled|Portal|IdContext|DisabledContext|SizeContext|FormProvider|FieldContext|MenuContext|TabsContext|Dropdown|Tooltip|Popover|Modal|Drawer|Spin|Alert|Notification|Message|AppContext|AppInsights|Floating|Dialog|PopUp|Auth(?!User)|GlobalNav|SiteHeader|NavBar|GoogleAnalytics|DataCollection|SearchHistory|SideEffect|NoSSR)/i.test(
+      value,
+    ) || matchesLayoutComponentOption(value)
   );
 };
 

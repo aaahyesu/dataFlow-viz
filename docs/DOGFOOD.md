@@ -89,4 +89,4 @@ After changing dataflow-viz sources, rebuild this repo (or use its package watch
 
 Design overview (packages, pick pipeline, matching): [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Issues / fix directions (GNB false positive, TanStack miss, Fiber(10), …): [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)
+Issues / fix directions (layout false positive, TanStack miss, Fiber(10), …): [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)
