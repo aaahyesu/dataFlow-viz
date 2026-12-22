@@ -43,11 +43,8 @@ type PanelSize = 'dock' | 'wide' | 'full';
 const NOISE_NAME =
   /^(Anonymous|Provider|Consumer|Context|ForwardRef|Memo|Fragment|Suspense|ErrorBoundary|HydrationBoundary|QueryClientProvider|ConfigProvider|ThemeProvider|AppProvider|AuthProvider)/i;
 
+/** Placed by the closed-state flex wrapper (pick + open FABs side by side). */
 const fabStyle: CSSProperties = {
-  position: 'fixed',
-  right: 16,
-  bottom: 16,
-  zIndex: 2147483646,
   border: '1px solid #3f4450',
   borderRadius: 8,
   background: '#1c1f26',

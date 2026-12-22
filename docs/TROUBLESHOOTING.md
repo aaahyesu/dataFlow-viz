@@ -326,6 +326,85 @@ Source 카드에 경로가 비어 있거나, React DevTools에는 `FeaturePanel/
 
 ---
 
+## 11. Source 카드가 `deps/react_jsx-dev-runtime.js:…`를 가리킴 (Vite)
+
+### 증상
+
+`examples/demo-app`(Vite dev)에서 `TodoList` pick → Source가 `deps/react_jsx-dev-runtime.js:244:30`.
+
+### 원인
+
+Vite는 React를 `http://localhost:…/node_modules/.vite/deps/react_jsx-dev-runtime.js?v=…`로 서빙한다.  
+`_debugStack` 첫 프레임은 이 파일의 `jsxDEV`이고, 기존 필터는 `node_modules/(react|react-dom|scheduler)/`만 걸러서 통과됨.
+
+### 수정 방향
+
+- `isRuntimeFramePath`: `node_modules`, `.vite`, `deps/`, `react_jsx-(dev-)runtime`, `react-dom`, `react.development|production`, `scheduler` 프레임 skip
+- **정규화 전 raw 경로**로 검사 (anchor 슬라이스가 `node_modules/.vite` 접두사를 잘라내기 때문)
+- `normalizeStackPath`에서 dev-server origin(`http://host:port`) 제거 → `src/App.tsx`
+
+### 한계
+
+브라우저 `Error.stack`에는 source map이 적용되지 않아서 줄 번호는 **Vite 변환 후** 기준이다 (`src/App.tsx:76:21` ↔ 원본 45행).  
+가리키는 곳은 DevTools와 같은 element 생성 위치(`<TodoList …/>`를 렌더하는 `TodoPanel`)다.
+
+### 확인
+
+- [ ] demo-app pick → `TodoList` → Source가 `src/App.tsx:…`
+
+### 관련 파일
+
+- `packages/react/src/fiber/resolve-source.ts`
+
+---
+
+## 12. 평범한 문자열인데 `↳ format (date/locale)` hop이 생김
+
+### 증상
+
+demo-app 할 일 `<li>`(`○ delectus aut autem`) pick → 전달 · 가공 경로에 `format (date/locale)`.
+
+### 원인
+
+화면 텍스트에 아이콘 sibling text(`○`)가 붙어 raw leaf(`title`)와 정확히 같지 않고, `screen.includes(rawStr)`만으로 format으로 판정했다.
+
+### 수정 방향
+
+- 포함(containment) 기반 format 판정은 **숫자/날짜형 raw**(`/^[\d\s.,:+\-/]+$/`)일 때만
+- 일반 문자열이 화면에 그대로 있으면 같은 값 + 주변 텍스트로 보고 mapper hop 없음
+- 날짜 key(`YYYYMMDD`) 매칭 경로는 그대로
+
+### 확인
+
+- [ ] 할 일 제목 pick → transform hop 없음
+- [ ] 날짜 raw(`20240102`) → `2024.01.02` 화면이면 format hop 유지
+
+### 관련 파일
+
+- `packages/react/src/provenance/value-trace.ts` (`buildValueTrace` format gate)
+
+---
+
+## 13. 닫힌 상태 FAB 두 개가 겹쳐서 하나만 보임
+
+### 증상
+
+overlay 닫힘 → `⌖ 요소 pick`과 `dataflow-viz` 버튼이 같은 위치(right 16 / bottom 16)에 겹침.
+
+### 원인
+
+wrapper가 `position: fixed` + flex인데, 각 버튼 `fabStyle`에도 `position: fixed; right: 16; bottom: 16`이 남아 flex 배치를 무시했다.
+
+### 수정 방향
+
+- `fabStyle`에서 위치 속성 제거, 위치는 closed-state wrapper만 담당
+
+### 관련 파일
+
+- `packages/react/src/overlay/DataflowOverlay.tsx`
+
+---
+
 ## 재현 체크리스트 (호스트 앱 검색 카드)
 
 1. `/search`에서 상품 카드 본문(제목·태그 영역) Alt+C pick  
