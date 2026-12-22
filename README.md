@@ -1,34 +1,86 @@
 # dataflow-viz
 
-Hybrid **React data-flow visualizer** (host-agnostic library): walk the real Fiber mount tree, show prop/Context edges, and overlay API/cache sources via pluggable adapters. Not tied to a specific product domain.
+**Click any value on screen → see which component renders it and which API response field it came from.**
 
-> Fiber inspection uses **unofficial React internals** (similar to React DevTools). Treat as a development-only tool.
+A DEV-only overlay for React apps. It walks the live Fiber mount tree, follows props / Context / hook state, and matches the clicked text against API caches (fetch, TanStack Query, RTK Query) through pluggable adapters. It is not tied to any product domain.
 
-## Packages
+![dataflow-viz demo: open the overlay, pick a list item, trace it to its API source](./docs/assets/demo.gif)
 
-| Package | Role |
-| --- | --- |
-| `@dataflow-viz/core` | Graph model, `GraphStore`, extension protocol |
-| `@dataflow-viz/react` | Fiber snapshotter, `DataflowVizProvider`, Dev Overlay |
-| `@dataflow-viz/adapter-fetch` | Patches `window.fetch` → source nodes |
-| `@dataflow-viz/adapter-tanstack-query` | Mirrors TanStack Query → source nodes **and** registers QueryClient for API value-trace |
+> Fiber inspection uses **unofficial React internals** (like React DevTools). Use it in development only; never ship it in a production bundle.
 
-## Install
+## What it does
 
-```bash
-pnpm add -D @dataflow-viz/core @dataflow-viz/react @dataflow-viz/adapter-fetch
-# optional
-pnpm add -D @dataflow-viz/adapter-tanstack-query
+- **Pick → provenance**: click a rendered value and get its chain: `API response field → state / Context → props → component`.
+- **API-first matching**: shows the API (REST path or query key), its payload, and only the response paths whose values appear in the clicked text (`[0].title = "delectus aut autem"`).
+- **Mount tree + sources**: browse the real component tree, filter noise, and see which fetch / query sources each component reads.
+- **Share with backend**: copy the API, payload and response path in one click.
+
+<details>
+<summary>Result panel (static screenshot)</summary>
+
+![Inspect panel: clicked value, API source, payload, response path, relay path](./docs/assets/inspect-result.png)
+
+</details>
+
+## Works on apps it has never seen
+
+Below is the [RealWorld “Conduit”](https://github.com/khaledosman/react-redux-realworld-example-app) example app (React 18 + Redux Toolkit + superagent/XHR, MIT), running against the public RealWorld demo API. The app was not written for dataflow-viz; the only change is wrapping its root:
+
+```diff
++ import '@dataflow-viz/adapter-fetch/install';
++ import { DataflowVizProvider } from '@dataflow-viz/react';
++ import { fetchAdapter } from '@dataflow-viz/adapter-fetch';
+  …
+  createRoot(document.getElementById('root')).render(
+    <React.StrictMode>
++     <DataflowVizProvider enabled={process.env.NODE_ENV === 'development'} adapters={[fetchAdapter()]}>
+        <Provider store={store}>
+          <Router><App /></Router>
+        </Provider>
++     </DataflowVizProvider>
+    </React.StrictMode>
+  );
 ```
 
-From this monorepo (local path / workspace):
+![dataflow-viz on the RealWorld Conduit app: article title → GET /api/articles articles[0].title, author → articles[1].author.username](./docs/assets/conduit.gif)
+
+There is no TanStack or RTK Query cache here, only plain Redux state. The clicked text is matched against the XHR responses captured by `adapter-fetch`:
+
+| Clicked | API source | Response path |
+| --- | --- | --- |
+| Article title | `/api/articles` | `articles[0].title` |
+| Author name | `/api/articles` | `articles[1].author.username` |
+| Tag | `/api/articles` | `articles[0].tagList[1]` |
+| Description | `/api/articles` | `articles[1].description` |
+
+(Unrelated to dataflow-viz, the app's original API host and theme CDN no longer exist, so the recording uses `https://api.realworld.show/api` and the official RealWorld theme CSS. Setup steps are in [`scripts/demo-gif/record-conduit.mjs`](./scripts/demo-gif/record-conduit.mjs).)
+
+## How it works
+
+```mermaid
+flowchart LR
+  Click["Click DOM text"] --> Fiber["DOM → Fiber owner"]
+  Fiber --> Match["Match text against<br/>props / Context / state"]
+  Match --> Api["Match against API caches<br/>(fetch · TanStack · RTK)"]
+  Api --> Panel["Inspect panel:<br/>API → relay → component"]
+  Adapters["Adapters<br/>adapter-fetch · adapter-tanstack-query"] -. register sources .-> Api
+```
+
+Full design (Korean) with pick / matching flowcharts: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+## Try the demo
 
 ```bash
 pnpm install
 pnpm build
+pnpm demo          # http://localhost:5177
 ```
 
+Click **dataflow-viz** (bottom-right) → **⌖ 요소 pick** → click a todo item → choose `TodoList`.
+
 ## Usage
+
+The packages are not published to npm yet. Build this repo and link the packages into your app (see [docs/DOGFOOD.md](./docs/DOGFOOD.md) for `link:` setup and Turbo/Next.js notes).
 
 ```tsx
 import { DataflowVizProvider } from '@dataflow-viz/react';
@@ -51,17 +103,36 @@ export function App() {
 }
 ```
 
-- Overlay: bottom-right panel. **Ctrl+`** toggles.
-- Filters: `all` | `sources` | `props`, plus name search.
-- Bridge: `window.__DATAFLOW_VIZ__` + `postMessage` channel `dataflow-viz` for a future browser extension.
+**Important:** apps using TanStack Query must pass `tanstackAdapter({ queryClient })` with the **same** `QueryClient` the app uses. Otherwise pick cannot walk API response data and falls back to layout Context / props.
+
+### Overlay controls
+
+| Action | How |
+| --- | --- |
+| Toggle overlay | **Ctrl + `** or the bottom-right button |
+| Pick an element | **Alt + C** or **⌖ 요소 pick** |
+| Toggle full-size panel | **Alt + F** |
+| Cancel pick / close | **Esc** |
+| Views | `출처` (provenance) · `tree` · `sources` · `search`, plus `hide noise` and depth filters |
+
+A bridge is exposed as `window.__DATAFLOW_VIZ__` and a `postMessage` channel `dataflow-viz` (reserved for a future browser extension).
 
 ### Manual mark (fallback)
 
 ```tsx
 import { mark } from '@dataflow-viz/react';
 
-const TrackedCard = mark(HotelCard, { name: 'HotelCard' });
+const TrackedCard = mark(ProductCard, { name: 'ProductCard' });
 ```
+
+## Packages
+
+| Package | Role |
+| --- | --- |
+| `@dataflow-viz/core` | Graph model, `GraphStore`, extension protocol, QueryClient registry |
+| `@dataflow-viz/react` | Fiber snapshotter, `DataflowVizProvider`, overlay, pick → provenance → inspect UI |
+| `@dataflow-viz/adapter-fetch` | Patches `window.fetch` / XHR → source nodes + HTTP call registry |
+| `@dataflow-viz/adapter-tanstack-query` | Mirrors TanStack Query → source nodes **and** registers the QueryClient for value-trace |
 
 ## Adapter contract
 
@@ -86,6 +157,14 @@ type DataflowAdapter = {
 
 Props are **summarized** only (type / ref id / short preview). Use `redactKeys` to hide sensitive prop names.
 
+## Docs
+
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md): packages, pick pipeline, matching rules (mermaid)
+- [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md): known false positives → cause → fix direction
+- [docs/DOGFOOD.md](./docs/DOGFOOD.md): wiring into a local host app
+
+Keep those docs in sync when behavior changes (see `.cursor/rules/architecture-docs.mdc`).
+
 ## Development
 
 ```bash
@@ -93,23 +172,12 @@ pnpm build
 pnpm typecheck
 ```
 
-## Architecture
+Re-record the README demo after UI changes (needs Chrome; run `pnpm demo` in another terminal first):
 
-Full design (Korean) with **mermaid** package / pick / matching flowcharts:
-
-→ [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
-
-Pick / matching issues and fix directions:
-
-→ [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)
-
-Keep those docs in sync when behavior changes (see `.cursor/rules/architecture-docs.mdc`).
-
-## Sample dogfood
-
-Local host wiring (`link:`, Turbo constraints): [docs/DOGFOOD.md](./docs/DOGFOOD.md).
-
-**Important:** hosts using TanStack Query must pass `tanstackAdapter({ queryClient })` so pick can walk response `data` (API-first). Without it, value-trace falls through to layout Context/GNB false positives.
+```bash
+pnpm demo:gif           # writes docs/assets/demo.gif + inspect-result.png
+pnpm demo:gif:conduit   # writes docs/assets/conduit.gif (Conduit app on :4100, see script header)
+```
 
 ## License
 
