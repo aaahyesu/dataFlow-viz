@@ -1,5 +1,6 @@
 import type { Fiber } from './types';
 import { HostRoot } from './types';
+import { matchesLayoutComponentOption } from '../provenance/matching-config';
 
 const REACT_CONTAINER_KEYS = [
   '__reactContainer$',
@@ -142,8 +143,8 @@ export const shouldIncludeFiber = (fiber: Fiber): boolean => {
   if (name.startsWith('Fiber(')) {
     return false;
   }
-  // Layout / GNB shells are never useful pick owners or graph foci
-  if (/^Gnb\w*|^withRedux\(|^MyApp$/i.test(name)) {
+  // Layout / global-nav shells are never useful pick owners or graph foci
+  if (/^(GlobalNav|SiteHeader|NavBar)\w*|^withRedux\(|^MyApp$/i.test(name) || matchesLayoutComponentOption(name)) {
     return false;
   }
   // Skip our own overlay internals
