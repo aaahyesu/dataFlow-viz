@@ -1,5 +1,7 @@
 /** Shared DOM text ↔ data value scoring (dates, joins, token lists). */
 
+import { matchesLayoutFieldOption } from './matching-config';
+
 export const normalizeText = (value: string): string => value.replace(/\s+/g, ' ').trim();
 
 export const toDateDigits = (value: string): string | null => {
@@ -237,18 +239,24 @@ export const isRichCompositeText = (text: string): boolean => {
   );
 };
 
+/**
+ * Generic layout vocabulary: a path segment that starts with one of these words
+ * (`nav`, `navItems`, `headerMenu`, `footer`, `layout.…`, `siteConfig`, …).
+ * Host-specific names go through `matching.layoutFieldPatterns` instead.
+ */
+const GENERIC_LAYOUT_SEGMENT =
+  /(^|\.)(?:[nN]av(?:igation|[bB]ar)?|[mM]enus?|[hH]eader|[fF]ooter|[bB]readcrumbs?|[lL]ayout|[sS]ite(?:Config|Settings))(?=$|[.[A-Z])/;
+const GENERIC_LAYOUT_CATEGORY = /(?:[nN]av|[hH]eader|[mM]enu)\w*Categor(?:y|ies)/;
+
 /** Nav / site-config layout fields — reject as owners of rich product copy */
 export const isSiteConfigFieldPath = (path: string): boolean =>
-  /(^|\.)(main(Pc|Mo)?\w*(Gnb|Nav|Header|Menu)|serverRendered\w*|gnb|webSite|website|siteNo|menuNo|navMenu|headerMenu|footerMenu|layoutConfig)(\.|$|[A-Z])/i.test(
-    path,
-  ) ||
-  /(Gnb|Nav|Header)Category|parent\w*Category|webSite\w*|siteNo|categoryNo|subCategories$/i.test(
-    path,
-  );
+  GENERIC_LAYOUT_SEGMENT.test(path) ||
+  GENERIC_LAYOUT_CATEGORY.test(path) ||
+  matchesLayoutFieldOption(path);
 
 /**
  * Fraction of needle length covered by related field string values.
- * Tiny layout IDs (siteNo=2) must not claim a long product marketing string.
+ * Tiny layout IDs (siteId=2) must not claim a long product marketing string.
  */
 export const relatedFieldsCoverageRatio = (
   needle: string,
@@ -309,7 +317,7 @@ export const hasInsufficientMultiFieldCoverage = (
   return ratio < threshold;
 };
 
-/** 상품/여정 UI 문자열이 GNB·사이트 설정 bag에 weak 매칭된 경우 */
+/** 상품/여정 UI 문자열이 레이아웃·사이트 설정 bag에 weak 매칭된 경우 */
 export const isWeakSiteConfigDomMatch = (
   path: string,
   needle: string,
@@ -751,7 +759,7 @@ export const matchMultiFieldInRecord = (
 
   const trimmed = related;
 
-  // Reject site-config compositions (GNB ids / category names) against long UI text
+  // Reject site-config compositions (nav ids / category names) against long UI text
   if (
     isWeakSiteConfigDomMatch(trimmed[0]!.path, needle, 650, trimmed) ||
     hasInsufficientMultiFieldCoverage(needle, trimmed)

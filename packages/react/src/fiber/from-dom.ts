@@ -5,12 +5,13 @@ import { ContextProvider } from './types';
 import { getDisplayName, shouldIncludeFiber } from './find-roots';
 import { registerFiber } from './fiber-registry';
 import { getFiberId } from './snapshot';
+import { matchesLayoutComponentOption } from '../provenance/matching-config';
 
 const NOISE_NAME =
   /^(Anonymous|Provider|Consumer|Context\.Provider|Context\.Consumer|ForwardRef|Memo\(|Fragment|Suspense|ErrorBoundary|HydrationBoundary|QueryClientProvider|ConfigProvider|ThemeProvider|AppProvider|AuthProvider|AntdThemeProvider|AppInsights|IntlProvider|StyleRegistry|PathnameContext|HeadManager|Router|SideEffect|SiteHeaderProvider|withRedux\(|MyApp)$/i;
 
 const LAYOUT_SHELL_NAME =
-  /^(MyApp|withRedux\(.+\)|Gnb\w*.*|Gnb.*Provider|HeaderProvider|FooterProvider|LayoutProvider)$/i;
+  /^(MyApp|withRedux\(.+\)|GlobalNav\w*|SiteHeader\w*|NavBar\w*|HeaderProvider|FooterProvider|LayoutProvider)$/i;
 
 const WRAPPER_NAME =
   /(Wrapper|Styled|Container|Layout|Box|Flex|Stack|Spacer|Divider|Section|Row|Col|Grid|Frame|Shell|Chrome|Slot|Portal|Overlay|Backdrop|Motion|Animate|Transition)$/i;
@@ -263,7 +264,9 @@ export const collectInspectCandidates = (start: Fiber | null): InspectCandidate[
 };
 
 export const isProviderShellName = (name: string): boolean =>
-  /Provider$/i.test(name.trim()) || LAYOUT_SHELL_NAME.test(name.trim());
+  /Provider$/i.test(name.trim()) ||
+  LAYOUT_SHELL_NAME.test(name.trim()) ||
+  matchesLayoutComponentOption(name.trim());
 
 /**
  * DevTools-like owner: nearest useful composite that actually renders UI,
