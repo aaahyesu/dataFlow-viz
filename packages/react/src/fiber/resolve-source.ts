@@ -10,6 +10,16 @@ const FILE_IN_PAREN = /\((.+?):(\d+):(\d+)\)$/;
 const FILE_AT_PREFIX = /(?:^|\s)at (?:.+?\s+)?(?:async\s+)?(.+?):(\d+):(\d+)$/;
 const FILE_FIREFOX = /@(.+?):(\d+):(\d+)$/;
 
+/**
+ * React / bundler runtime frames, not the component's own code.
+ * Vite dev serves React from `/node_modules/.vite/deps/react_jsx-dev-runtime.js`,
+ * so the top frame of `_debugStack` is `jsxDEV` there: skip it and take the caller.
+ */
+const RUNTIME_FRAME =
+  /[/\\]node_modules[/\\]|[/\\]\.vite[/\\]|(?:^|[/\\])deps[/\\]|react[_-]jsx-(?:dev-)?runtime|react-dom|react\.(?:development|production)|(?:^|[/\\])scheduler[/\\]/i;
+
+export const isRuntimeFramePath = (file: string): boolean => RUNTIME_FRAME.test(file);
+
 const isUsefulSourcePath = (file: string): boolean => {
   if (!file || file === '<anonymous>') {
     return false;
@@ -17,11 +27,7 @@ const isUsefulSourcePath = (file: string): boolean => {
   if (/^\[native code\]/i.test(file)) {
     return false;
   }
-  // Skip pure react package frames (keep app code even under monorepo node_modules link)
-  if (
-    /[/\\]node_modules[/\\](react|react-dom|scheduler)[/\\]/i.test(file) ||
-    /react-dom-client|react\.development/i.test(file)
-  ) {
+  if (isRuntimeFramePath(file)) {
     return false;
   }
   return (
@@ -57,6 +63,9 @@ export const normalizeStackPath = (file: string): string => {
   if (queryIndex !== -1) {
     path = path.slice(0, queryIndex);
   }
+
+  // Dev-server URL → path (`http://localhost:5177/src/App.tsx` → `/src/App.tsx`)
+  path = path.replace(/^(?:https?|file):\/\/[^/]*/i, '');
 
   const webpackInternal = path.match(/^webpack-internal:\/\/\/?(.*)$/);
   if (webpackInternal?.[1]) {
@@ -105,7 +114,12 @@ export const parseStackFrameLocation = (
   if (!match) {
     return null;
   }
-  const fileName = normalizeStackPath(match[1] ?? '');
+  const rawFile = match[1] ?? '';
+  // Check before normalizing: anchors may slice away the node_modules/.vite prefix
+  if (isRuntimeFramePath(rawFile)) {
+    return null;
+  }
+  const fileName = normalizeStackPath(rawFile);
   const lineNumber = Number(match[2]);
   const columnNumber = Number(match[3]);
   if (!isUsefulSourcePath(fileName) || !Number.isFinite(lineNumber) || lineNumber <= 0) {

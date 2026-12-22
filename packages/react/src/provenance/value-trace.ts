@@ -1181,12 +1181,16 @@ export const buildValueTrace = (input: {
         const parts = item.split(/[.\-/]/);
         return `${parts[0]}${parts[1]?.padStart(2, '0')}${parts[2]?.padStart(2, '0')}`;
       }) ?? [];
+    // Plain text that appears verbatim on screen is the same value next to sibling
+    // text (`○ {title}`), not a date/locale format — only numeric/date-like raw
+    // values (3 → "3명", 2024-01-02 → "2024-01-02 (화)") count as formatted by containment.
+    const rawIsNumericLike = /^[\d\s.,:+\-/]+$/.test(rawStr);
     const looksFormatted =
       !isComposeUi &&
       !!rawStr &&
       !!screen &&
       rawStr !== screen &&
-      (screen.includes(rawStr) ||
+      ((rawIsNumericLike && screen.includes(rawStr)) ||
         (rawDateKey.length === 8 &&
           screenDates.length <= 2 &&
           screenDates.includes(rawDateKey) &&
